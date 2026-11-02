@@ -42,7 +42,8 @@ public sealed class AuthService(SqlConnectionFactory connections)
 
     public async Task<OperationResult<object>> RegisterAsync(RegisterRequest request, CancellationToken ct)
     {
-        if (request.Username.Length is < 3 or > 50 || request.Password.Length < 8 || string.IsNullOrWhiteSpace(request.FullName) || string.IsNullOrWhiteSpace(request.Phone))
+        if (string.IsNullOrWhiteSpace(request.Username) || request.Username.Trim().Length is < 3 or > 50 ||
+            request.Password is null || request.Password.Length is < 8 or > 128 || string.IsNullOrWhiteSpace(request.FullName) || string.IsNullOrWhiteSpace(request.Phone))
             return OperationResult<object>.Fail("VALIDATION_ERROR", "Kiểm tra lại tên đăng nhập, mật khẩu, họ tên và số điện thoại.");
         await using var connection = await connections.OpenAsync(ct);
         await using var transaction = await connection.BeginTransactionAsync(ct);
@@ -94,7 +95,7 @@ public sealed class AuthService(SqlConnectionFactory connections)
 
     public async Task<OperationResult<object>> ChangePasswordAsync(int accountId, ChangePasswordRequest request, CancellationToken ct)
     {
-        if (request.NewPassword.Length < 8) return OperationResult<object>.Fail("INVALID_PASSWORD", "Mật khẩu mới cần tối thiểu 8 ký tự.");
+        if (string.IsNullOrEmpty(request.CurrentPassword) || request.NewPassword is null || request.NewPassword.Length is < 8 or > 128) return OperationResult<object>.Fail("INVALID_PASSWORD", "Mật khẩu mới cần từ 8 đến 128 ký tự và phải cung cấp mật khẩu hiện tại.");
         await using var connection = await connections.OpenAsync(ct);
         await using var find = new SqlCommand("SELECT Password_Hash FROM dbo.App_Accounts WHERE Account_ID = @id", connection);
         find.Parameters.AddWithValue("@id", accountId);

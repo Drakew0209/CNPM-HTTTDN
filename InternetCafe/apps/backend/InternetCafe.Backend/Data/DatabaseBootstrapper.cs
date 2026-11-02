@@ -3,14 +3,27 @@ using Microsoft.Data.SqlClient;
 
 namespace InternetCafe.Backend.Data;
 
-public sealed class DatabaseBootstrapper(SqlConnectionFactory connections)
+public sealed class DatabaseBootstrapper(SqlConnectionFactory connections, IHostEnvironment environment, IConfiguration configuration)
 {
     public async Task ApplyAsync(CancellationToken cancellationToken = default)
     {
         await using var connection = await connections.OpenAsync(cancellationToken);
         await EnsureGroupSchemaAsync(connection, cancellationToken);
+        // SQL Server must see these columns before compiling the migration's INSERT/UPDATE statements.
+        await using (var columns = new SqlCommand("""
+            IF COL_LENGTH('dbo.Products', 'Image_Url') IS NULL
+                ALTER TABLE dbo.Products ADD Image_Url NVARCHAR(500) NULL;
+            IF COL_LENGTH('dbo.Payroll', 'Workflow_Status') IS NULL
+                ALTER TABLE dbo.Payroll ADD Workflow_Status VARCHAR(20) NOT NULL
+                    CONSTRAINT DF_Payroll_Workflow_Status DEFAULT 'Draft';
+            IF COL_LENGTH('dbo.Inventory_Transactions', 'Supplier_ID') IS NULL
+                ALTER TABLE dbo.Inventory_Transactions ADD Supplier_ID INT NULL;
+            """, connection))
+            await columns.ExecuteNonQueryAsync(cancellationToken);
         await using (var command = new SqlCommand(MigrationSql, connection))
             await command.ExecuteNonQueryAsync(cancellationToken);
+
+        if (!environment.IsDevelopment() && !configuration.GetValue<bool>("Backend:EnableDemoData")) return;
 
         // The group schema deliberately owns its business data.  This seed only fills an
         // empty table, so starting the API never overwrites a classmate's existing data.
@@ -154,7 +167,6 @@ public sealed class DatabaseBootstrapper(SqlConnectionFactory connections)
         BEGIN TRANSACTION;
 
         IF COL_LENGTH('dbo.Customers', 'Email') IS NULL ALTER TABLE dbo.Customers ADD Email VARCHAR(100) NULL;
-        IF COL_LENGTH('dbo.Products', 'Image_Url') IS NULL ALTER TABLE dbo.Products ADD Image_Url NVARCHAR(500) NULL;
         IF COL_LENGTH('dbo.Orders', 'Notes') IS NULL ALTER TABLE dbo.Orders ADD Notes NVARCHAR(500) NULL;
         IF COL_LENGTH('dbo.Employees', 'Qualification') IS NULL ALTER TABLE dbo.Employees ADD Qualification NVARCHAR(255) NULL;
         IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Employees') AND name = 'Gender' AND TYPE_NAME(user_type_id) <> 'nvarchar')
@@ -262,8 +274,6 @@ public sealed class DatabaseBootstrapper(SqlConnectionFactory connections)
         -- Each schema addition runs through dynamic SQL. SQL Server compiles an
         -- entire batch before executing it, so a later constraint in the same
         -- batch cannot reliably refer to a column added immediately above.
-        IF COL_LENGTH('dbo.Inventory_Transactions', 'Supplier_ID') IS NULL
-            EXEC(N'ALTER TABLE dbo.Inventory_Transactions ADD Supplier_ID INT NULL;');
         IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = 'FK_Inventory_Transactions_Supplier')
             EXEC(N'ALTER TABLE dbo.Inventory_Transactions ADD CONSTRAINT FK_Inventory_Transactions_Supplier
                    FOREIGN KEY (Supplier_ID) REFERENCES dbo.Suppliers(Supplier_ID);');
@@ -295,9 +305,6 @@ public sealed class DatabaseBootstrapper(SqlConnectionFactory connections)
                WHERE s.Lifecycle_Status = ''Published'' AND c.Status = ''Active''
                  AND NOT EXISTS (SELECT 1 FROM dbo.Survey_Targets st WHERE st.Survey_ID = s.Survey_ID);');
 
-        IF COL_LENGTH('dbo.Payroll', 'Workflow_Status') IS NULL
-            EXEC(N'ALTER TABLE dbo.Payroll ADD Workflow_Status VARCHAR(20) NOT NULL
-                   CONSTRAINT DF_Payroll_Workflow_Status DEFAULT ''Draft'';');
         IF NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = 'CHK_Payroll_Workflow_Status')
             EXEC(N'ALTER TABLE dbo.Payroll ADD CONSTRAINT CHK_Payroll_Workflow_Status
                    CHECK (Workflow_Status IN (''Draft'', ''Approved'', ''Paid''));');
@@ -446,6 +453,14 @@ public sealed class DatabaseBootstrapper(SqlConnectionFactory connections)
             WHERE Inv_Trans_ID = 2;
 
         -- Production upgrade 1: Cho phép Withdraw trong Transactions
+        -- Each order may have one charge and one refund, both recorded in the ledger.
+        IF EXISTS (SELECT 1 FROM sys.indexes i WHERE i.object_id = OBJECT_ID('dbo.Transactions')
+                   AND i.name = 'UQ_Transactions_Order'
+                   AND (SELECT COUNT(*) FROM sys.index_columns ic WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.key_ordinal > 0) = 1)
+            DROP INDEX UQ_Transactions_Order ON dbo.Transactions;
+        IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID('dbo.Transactions') AND name = 'UQ_Transactions_Order')
+            CREATE UNIQUE INDEX UQ_Transactions_Order ON dbo.Transactions (Order_ID, Trans_Type) WHERE Order_ID IS NOT NULL;
+
         IF EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = 'CHK_Trans_Type')
         BEGIN
             ALTER TABLE dbo.Transactions DROP CONSTRAINT CHK_Trans_Type;

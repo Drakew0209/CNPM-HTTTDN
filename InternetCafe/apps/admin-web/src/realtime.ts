@@ -22,7 +22,7 @@ export function subscribeTopupRequested(listener: TopupListener) {
 }
 
 export function connectRealtime(token: string, refresh: () => void) {
-  const url = import.meta.env.VITE_SIGNALR_URL;
+  const url = import.meta.env.VITE_SIGNALR_URL || (import.meta.env.PROD ? '/hubs/internetcafe' : '');
   if (!url) return () => {};
   const connection = new HubConnectionBuilder()
     .withUrl(url, { accessTokenFactory: () => token })

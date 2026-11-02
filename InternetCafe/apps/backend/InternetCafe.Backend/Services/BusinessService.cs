@@ -242,7 +242,13 @@ public sealed class BusinessService(SqlConnectionFactory connections, IHubContex
             await using var duplicate = new SqlCommand("SELECT TopUp_ID, Amount, Status, Note, Requested_At FROM dbo.TopUp_Requests WHERE Customer_ID = @customerId AND Idempotency_Key = @key", connection);
             duplicate.Parameters.AddWithValue("@customerId", identity.CustomerId.Value); duplicate.Parameters.AddWithValue("@key", request.IdempotencyKey ?? "");
             await using var reader = await duplicate.ExecuteReaderAsync(ct);
-            if (await reader.ReadAsync(ct)) return OperationResult<object>.Ok(new TopupDto(CafeRepository.Id("topup", reader.GetInt32(0)), CafeRepository.Id("c", identity.CustomerId.Value), reader.GetDecimal(1), reader.GetString(2), reader.IsDBNull(3) ? "" : reader.GetString(3), reader.GetDateTime(4)));
+            if (await reader.ReadAsync(ct))
+            {
+                var note = reader.IsDBNull(3) ? "" : reader.GetString(3);
+                if (reader.GetDecimal(1) != request.Amount || note != (request.Note?.Trim() ?? ""))
+                    return OperationResult<object>.Fail("IDEMPOTENCY_CONFLICT", "Idempotency key đã được dùng với nội dung khác.", StatusCodes.Status409Conflict);
+                return OperationResult<object>.Ok(new TopupDto(CafeRepository.Id("topup", reader.GetInt32(0)), CafeRepository.Id("c", identity.CustomerId.Value), reader.GetDecimal(1), reader.GetString(2), note, reader.GetDateTime(4)));
+            }
             throw;
         }
     }
@@ -410,7 +416,7 @@ public sealed class BusinessService(SqlConnectionFactory connections, IHubContex
     public async Task<OperationResult<object>> CreateOrderAsync(IdentityContext identity, CreateOrderRequest request, CancellationToken ct)
     {
         if (identity.CustomerId is null) return OperationResult<object>.Fail("FORBIDDEN", "Chỉ khách hàng có thể đặt món.", StatusCodes.Status403Forbidden);
-        var computerId = TryId(request.ComputerId, "pc"); if (computerId is null || request.Items.Count == 0 || request.Items.Any(x => x.Quantity <= 0)) return OperationResult<object>.Fail("VALIDATION_ERROR", "Giỏ hàng hoặc mã máy không hợp lệ.");
+        var computerId = TryId(request.ComputerId, "pc"); if (computerId is null || request.Items is null || request.Items.Count == 0 || request.Items.Any(x => x is null || x.Quantity <= 0) || request.Items.Select(x => x.ProductId).Distinct(StringComparer.OrdinalIgnoreCase).Count() != request.Items.Count) return OperationResult<object>.Fail("VALIDATION_ERROR", "Giỏ hàng hoặc mã máy không hợp lệ.");
         await using var connection = await connections.OpenAsync(ct); await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.Serializable, ct);
         var requestHash = request.IdempotencyKey is null ? null : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new { request.ComputerId, request.Items, request.Note }))));
         if (request.IdempotencyKey is not null)

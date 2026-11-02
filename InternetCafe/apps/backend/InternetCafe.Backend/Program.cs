@@ -3,6 +3,7 @@ using InternetCafe.Backend.Data;
 using InternetCafe.Backend.Services;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Http.Json;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Data.SqlClient;
@@ -68,15 +69,17 @@ app.UseExceptionHandler(exceptionApp =>
 {
     exceptionApp.Run(async context =>
     {
-        context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+        var status = context.Features.Get<IExceptionHandlerFeature>()?.Error is BadHttpRequestException badRequest
+            ? badRequest.StatusCode : StatusCodes.Status500InternalServerError;
+        context.Response.StatusCode = status;
         context.Response.ContentType = "application/json";
         await context.Response.WriteAsJsonAsync(new
         {
             error = new
             {
-                code = "INTERNAL_SERVER_ERROR",
-                message = "Đã xảy ra lỗi trên hệ thống máy chủ. Vui lòng thử lại sau.",
-                status = StatusCodes.Status500InternalServerError
+                code = status < 500 ? "BAD_REQUEST" : "INTERNAL_SERVER_ERROR",
+                message = status < 500 ? "Nội dung yêu cầu không hợp lệ." : "Đã xảy ra lỗi trên hệ thống máy chủ. Vui lòng thử lại sau.",
+                status
             }
         });
     });
@@ -148,15 +151,15 @@ api.MapGet("/products", [Authorize] async (HttpContext context, CafeRepository r
     Results.Ok(Api.List(await repository.ProductsAsync(context.User.IdentityContext(), ct), context.Request)));
 api.MapGet("/categories", [Authorize] async (HttpContext context, CafeRepository repository, CancellationToken ct) =>
     Results.Ok(Api.List(await repository.CategoriesAsync(context.User.IdentityContext(), ct), context.Request)));
-api.MapGet("/orders", [Authorize] async (HttpContext context, CafeRepository repository, CancellationToken ct) =>
+api.MapGet("/orders", [Authorize(Roles = Roles.Owner + "," + Roles.Manager + "," + Roles.Cashier + "," + Roles.Customer)] async (HttpContext context, CafeRepository repository, CancellationToken ct) =>
     Results.Ok(Api.List(await repository.OrdersAsync(context.User.IdentityContext(), ct), context.Request)));
-api.MapGet("/topups", [Authorize] async (HttpContext context, CafeRepository repository, CancellationToken ct) =>
+api.MapGet("/topups", [Authorize(Roles = Roles.Owner + "," + Roles.Manager + "," + Roles.Cashier + "," + Roles.Customer)] async (HttpContext context, CafeRepository repository, CancellationToken ct) =>
     Results.Ok(Api.List(await repository.TopupsAsync(context.User.IdentityContext(), ct), context.Request)));
-api.MapGet("/sessions", [Authorize] async (HttpContext context, CafeRepository repository, CancellationToken ct) =>
+api.MapGet("/sessions", [Authorize(Roles = Roles.Owner + "," + Roles.Manager + "," + Roles.Cashier + "," + Roles.Customer)] async (HttpContext context, CafeRepository repository, CancellationToken ct) =>
     Results.Ok(Api.List(await repository.SessionsAsync(context.User.IdentityContext(), ct), context.Request)));
-api.MapGet("/customers", [Authorize] async (HttpContext context, CafeRepository repository, CancellationToken ct) =>
+api.MapGet("/customers", [Authorize(Roles = Roles.Owner + "," + Roles.Manager + "," + Roles.Cashier + "," + Roles.Customer)] async (HttpContext context, CafeRepository repository, CancellationToken ct) =>
     Results.Ok(Api.List(await repository.CustomersAsync(context.User.IdentityContext(), ct), context.Request)));
-api.MapGet("/transactions", [Authorize] async (HttpContext context, CafeRepository repository, CancellationToken ct) =>
+api.MapGet("/transactions", [Authorize(Roles = Roles.Owner + "," + Roles.Manager + "," + Roles.Cashier + "," + Roles.Customer)] async (HttpContext context, CafeRepository repository, CancellationToken ct) =>
     Results.Ok(Api.List(await repository.TransactionsAsync(context.User.IdentityContext(), ct), context.Request)));
 api.MapGet("/suppliers", [Authorize] async (HttpContext context, ManagementRepository repository, CancellationToken ct) =>
     Results.Ok(Api.List(await repository.SuppliersAsync(context.User.IdentityContext(), ct), context.Request)));
@@ -274,6 +277,8 @@ api.MapPost("/surveys/{id}/responses", [Authorize] async (HttpContext context, s
     (await service.SubmitSurveyAsync(context.User.IdentityContext(), id, body, ct)).ToResult());
 
 app.MapHub<CafeHub>("/hubs/internetcafe").RequireAuthorization();
+app.MapGet("/api/{**path}", () => Results.NotFound());
+app.MapFallbackToFile("index.html");
 app.Run();
 
 public partial class Program;

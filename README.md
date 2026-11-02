@@ -2,6 +2,8 @@
 
 Dự án đồ án môn học **Công nghệ Phần mềm & Hệ thống Thông tin Doanh nghiệp**. Hệ thống quản trị vận hành toàn diện chuỗi phòng net / cyber cafe hiện đại chuẩn Enterprise, bao gồm cổng Web Admin cho quản lý và nhân viên, API Backend hiệu năng cao kết nối CSDL SQL Server, và ứng dụng Client WPF chạy trực tiếp trên máy trạm người chơi.
 
+Kiểm thử và production: xem [báo cáo coverage, lỗi đã sửa và hướng dẫn build](testing/COVERAGE_REVIEW.md), [các edge case cần kiểm chứng thêm](testing/EDGE_CASES.md). Chạy `chay-production.ps1` để đóng gói frontend đã minify cùng backend; các script Vite dev/demo vẫn phục vụ source để phát triển. Mọi JavaScript gửi xuống trình duyệt đều có thể xem bằng DevTools.
+
 ---
 
 ## 📁 Cấu Trúc Thư Mục Dự Án (Project Structure)

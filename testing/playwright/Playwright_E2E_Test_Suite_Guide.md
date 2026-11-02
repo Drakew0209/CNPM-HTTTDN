@@ -1,7 +1,7 @@
 # Hướng Dẫn Kiểm Thử Tự Động Giao Diện E2E Bằng Playwright
 ## InternetCafe Management System (Web Admin + Desktop Client App)
 
-Tài liệu này đặc tả toàn bộ bộ kiểm thử tự động hóa đầu-cuối (**Playwright End-to-End Test Suite**) bao phủ 100% các phân hệ nghiệp vụ của **Cổng Web Quản trị (Admin Web)** và luồng tương tác thực tế với **Ứng dụng Máy trạm Khách hàng (Desktop Client App)**.
+Tài liệu này mô tả 34 kịch bản giao diện và mô phỏng tương tác khách hàng trên Web Admin. Cấu hình mặc định dùng MSW trong trình duyệt; đây không phải kiểm thử ứng dụng WPF hoặc backend SQL Server thật, và không chứng minh coverage nghiệp vụ 100%. Xem [báo cáo rà soát coverage](../COVERAGE_REVIEW.md) và [edge case bổ sung](../EDGE_CASES.md) để biết phạm vi đã kiểm chứng và phần còn thiếu.
 
 ---
 
@@ -9,7 +9,7 @@ Tài liệu này đặc tả toàn bộ bộ kiểm thử tự động hóa đ�
 
 * **Công nghệ sử dụng**: [Playwright](https://playwright.dev/) (`@playwright/test ^1.58.0`), Node.js, Chromium Headless.
 * **Tổng số kịch bản E2E**: **34 Test Cases**.
-* **Tỷ lệ Pass**: **100% (34/34 Passed)**.
+* **Kết quả chạy**: cần lấy từ lần chạy hiện tại; số test pass không phải tỷ lệ coverage nghiệp vụ.
 * **Thời gian thực thi trung bình**: ~1.5 - 2 phút.
 * **Báo cáo trực quan**: Sinh tự động báo cáo HTML kèm video/trace tại `InternetCafe/apps/admin-web/playwright-report/index.html`.
 

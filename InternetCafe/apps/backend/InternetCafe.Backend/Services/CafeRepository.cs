@@ -86,12 +86,14 @@ public sealed class CafeRepository(SqlConnectionFactory connections, ManagementR
     public Task<IReadOnlyList<ComputerDto>> ComputersAsync(IdentityContext identity, CancellationToken ct) => QueryAsync("""
         SELECT c.Computer_ID, c.Computer_Code, c.Zone_Type, c.Status, c.Hourly_Rate,
             CASE WHEN h.Last_Seen_At >= DATEADD(second, -30, SYSUTCDATETIME()) THEN CAST(1 AS bit) ELSE CAST(0 AS bit) END AS IsOnline,
-            s.Customer_ID, s.Session_ID
+            CASE WHEN @operator = 1 OR s.Customer_ID = @customerId THEN s.Customer_ID END,
+            CASE WHEN @operator = 1 OR s.Customer_ID = @customerId THEN s.Session_ID END
         FROM dbo.Computers c
         LEFT JOIN dbo.Machine_Heartbeats h ON h.Computer_ID = c.Computer_ID
         OUTER APPLY (SELECT TOP 1 Customer_ID, Session_ID FROM dbo.Usage_Sessions WHERE Computer_ID = c.Computer_ID AND Status = 'Active' ORDER BY Session_ID DESC) s
         ORDER BY c.Computer_Code
-        """, reader => new ComputerDto(Id("pc", reader.GetInt32(0)), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.GetBoolean(5), reader.GetDecimal(4), NullableId("c", reader, 6), NullableId("session", reader, 7)), ct);
+        """, reader => new ComputerDto(Id("pc", reader.GetInt32(0)), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.GetBoolean(5), reader.GetDecimal(4), NullableId("c", reader, 6), NullableId("session", reader, 7)), ct,
+        ("@operator", identity.IsOperator ? 1 : 0), ("@customerId", (object?)identity.CustomerId ?? DBNull.Value));
 
     public Task<IReadOnlyList<CategoryDto>> CategoriesAsync(IdentityContext identity, CancellationToken ct) => QueryAsync("SELECT Category_ID, Category_Name FROM dbo.Product_Categories ORDER BY Category_Name", reader => new CategoryDto(Id("cat", reader.GetInt32(0)), reader.GetString(1)), ct);
 
@@ -107,7 +109,7 @@ public sealed class CafeRepository(SqlConnectionFactory connections, ManagementR
 
     public Task<IReadOnlyList<CustomerDto>> CustomersAsync(IdentityContext identity, CancellationToken ct)
     {
-        var ownOnly = identity.Role is Roles.Customer or Roles.Staff;
+        var ownOnly = !identity.IsOperator;
         return QueryAsync("""
             SELECT c.Customer_ID, c.Username, c.Full_Name, c.Phone_Number, c.Email, c.Date_Of_Birth, c.Hobbies, t.Tier_Name, c.Balance, c.Status, c.Citizen_ID
             FROM dbo.Customers c JOIN dbo.Membership_Tier t ON t.Tier_ID = c.Tier_ID
@@ -123,7 +125,7 @@ public sealed class CafeRepository(SqlConnectionFactory connections, ManagementR
             SELECT Order_ID, Customer_ID, Computer_ID, Total_Amount, Status, Notes, Order_Date
             FROM dbo.Orders WHERE (@customer = 0 OR Customer_ID = @customerId) ORDER BY Order_Date DESC, Order_ID DESC
             """, connection);
-        command.Parameters.AddWithValue("@customer", identity.Role == Roles.Customer ? 1 : 0);
+        command.Parameters.AddWithValue("@customer", !identity.IsOperator ? 1 : 0);
         command.Parameters.AddWithValue("@customerId", (object?)identity.CustomerId ?? DBNull.Value);
         var orders = new List<OrderDto>();
         await using var reader = await command.ExecuteReaderAsync(ct);
@@ -146,19 +148,19 @@ public sealed class CafeRepository(SqlConnectionFactory connections, ManagementR
         SELECT TopUp_ID, Customer_ID, Amount, Status, Note, Requested_At FROM dbo.TopUp_Requests
         WHERE (@customer = 0 OR Customer_ID = @customerId) ORDER BY Requested_At DESC, TopUp_ID DESC
         """, reader => new TopupDto(Id("topup", reader.GetInt32(0)), Id("c", reader.GetInt32(1)), reader.GetDecimal(2), reader.GetString(3), StringValue(reader, 4), reader.GetDateTime(5)), ct,
-        ("@customer", identity.Role == Roles.Customer ? 1 : 0), ("@customerId", (object?)identity.CustomerId ?? DBNull.Value));
+        ("@customer", !identity.IsOperator ? 1 : 0), ("@customerId", (object?)identity.CustomerId ?? DBNull.Value));
 
     public Task<IReadOnlyList<SessionDto>> SessionsAsync(IdentityContext identity, CancellationToken ct) => QueryAsync("""
         SELECT Session_ID, Customer_ID, Computer_ID, Start_Time, End_Time, Start_Balance, Amount, Status, Applied_Hourly_Rate
         FROM dbo.Usage_Sessions WHERE (@customer = 0 OR Customer_ID = @customerId) ORDER BY Start_Time DESC, Session_ID DESC
         """, reader => new SessionDto(Id("session", reader.GetInt32(0)), Id("c", reader.GetInt32(1)), Id("pc", reader.GetInt32(2)), reader.GetDateTime(3), NullableDate(reader, 4), DecimalValue(reader, 5), DecimalValue(reader, 6), reader.GetString(7), DecimalValue(reader, 8)), ct,
-        ("@customer", identity.Role == Roles.Customer ? 1 : 0), ("@customerId", (object?)identity.CustomerId ?? DBNull.Value));
+        ("@customer", !identity.IsOperator ? 1 : 0), ("@customerId", (object?)identity.CustomerId ?? DBNull.Value));
 
     public Task<IReadOnlyList<TransactionDto>> TransactionsAsync(IdentityContext identity, CancellationToken ct) => QueryAsync("""
         SELECT Transaction_ID, Customer_ID, Trans_Type, Amount, COALESCE(Order_ID, Session_ID, Transaction_ID), Trans_Date
         FROM dbo.Transactions WHERE (@customer = 0 OR Customer_ID = @customerId) ORDER BY Trans_Date DESC, Transaction_ID DESC
         """, reader => new TransactionDto(Id("tx", reader.GetInt32(0)), Id("c", reader.GetInt32(1)), reader.GetString(2), reader.GetDecimal(3), reader.GetInt32(4).ToString(), reader.GetDateTime(5)), ct,
-        ("@customer", identity.Role == Roles.Customer ? 1 : 0), ("@customerId", (object?)identity.CustomerId ?? DBNull.Value));
+        ("@customer", !identity.IsOperator ? 1 : 0), ("@customerId", (object?)identity.CustomerId ?? DBNull.Value));
 
     public async Task<object> ReportAsync(DateOnly? from, DateOnly? to, CancellationToken ct)
     {

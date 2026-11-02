@@ -12,4 +12,13 @@
     <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" Version="10.0.0" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Content Include="..\..\admin-web\dist\**\*" Exclude="..\..\admin-web\dist\**\*.map;..\..\admin-web\dist\mockServiceWorker.js;..\..\admin-web\dist\images\food\**;..\..\admin-web\dist\images\games\**"
+             Link="wwwroot\%(RecursiveDir)%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <Target Name="RequireWebBuild" BeforeTargets="ComputeFilesToPublish">
+    <Error Condition="!Exists('..\..\admin-web\dist\index.html')" Text="Build admin-web with npm run build before publishing the backend." />
+  </Target>
+
 </Project>
