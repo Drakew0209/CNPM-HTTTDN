@@ -187,64 +187,117 @@ public sealed class BusinessService(SqlConnectionFactory connections, IHubContex
     {
         if (identity.CustomerId is null) return OperationResult<object>.Fail("FORBIDDEN", "Chỉ khách hàng có thể tạo yêu cầu nạp.", StatusCodes.Status403Forbidden);
         if (request.Amount is < 1000 or > 10000000) return OperationResult<object>.Fail("VALIDATION_ERROR", "Số tiền nạp từ 1.000 đến 10.000.000 đồng.");
+        if (request.Amount != decimal.Truncate(request.Amount))
+            return OperationResult<object>.Fail("VALIDATION_ERROR", "Số tiền nạp phải là số nguyên.");
         await using var connection = await connections.OpenAsync(ct);
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+        if (request.IdempotencyKey is { } key)
+        {
+            await using var previous = new SqlCommand("""
+                SELECT TopUp_ID, Amount, Status, Note, Requested_At, Decided_At, Bonus_Amount, Promotion_Name, Combo_ID
+                FROM dbo.TopUp_Requests WITH (UPDLOCK, HOLDLOCK)
+                WHERE Customer_ID = @customerId AND Idempotency_Key = @key
+                """, connection, transaction);
+            previous.Parameters.AddWithValue("@customerId", identity.CustomerId.Value);
+            previous.Parameters.AddWithValue("@key", key);
+            await using var reader = await previous.ExecuteReaderAsync(ct);
+            if (await reader.ReadAsync(ct))
+            {
+                var replay = new TopupDto(CafeRepository.Id("topup", reader.GetInt32(0)), CafeRepository.Id("c", identity.CustomerId.Value),
+                    reader.GetDecimal(1), reader.GetString(2), reader.IsDBNull(3) ? "" : reader.GetString(3), reader.GetDateTime(4),
+                    reader.IsDBNull(5) ? null : reader.GetDateTime(5), reader.GetDecimal(6), reader.IsDBNull(7) ? null : reader.GetString(7));
+                int? savedCombo = reader.IsDBNull(8) ? null : reader.GetInt32(8);
+                await reader.CloseAsync();
+                if (replay.Amount != request.Amount || replay.Note != (request.Note?.Trim() ?? "") ||
+                    savedCombo != (request.ComboId is { } requestedCombo ? TryId(requestedCombo, "combo") : null))
+                    return OperationResult<object>.Fail("IDEMPOTENCY_CONFLICT", "Mã yêu cầu đã được dùng với nội dung khác.", StatusCodes.Status409Conflict);
+                await transaction.CommitAsync(ct);
+                return OperationResult<object>.Ok(replay);
+            }
+        }
+
+        int? comboId = null;
+        decimal bonus;
+        string? promotionName;
+        if (request.ComboId is { } comboCode)
+        {
+            comboId = TryId(comboCode, "combo");
+            await using var combo = new SqlCommand("""
+                SELECT Combo_Name, Price, Bonus_Balance FROM dbo.Combos WHERE Combo_ID = @id AND Is_Active = 1
+                """, connection, transaction);
+            combo.Parameters.AddWithValue("@id", (object?)comboId ?? DBNull.Value);
+            await using var reader = await combo.ExecuteReaderAsync(ct);
+            if (!await reader.ReadAsync(ct) || reader.GetDecimal(1) != request.Amount)
+                return OperationResult<object>.Fail("COMBO_INVALID", "Combo không còn áp dụng hoặc giá nạp đã thay đổi.", StatusCodes.Status409Conflict);
+            promotionName = reader.GetString(0);
+            bonus = reader.GetDecimal(2);
+        }
+        else
+        {
+            var promotion = Promotion.BestForTopup(await PromotionRepository.ReadAsync(connection, transaction, true, ct));
+            bonus = promotion?.Apply(request.Amount) ?? 0;
+            promotionName = promotion?.Name;
+        }
+        if (request.ExpectedBonus is { } expected && expected != bonus)
+            return OperationResult<object>.Fail("PROMOTION_CHANGED", "Tiền thưởng đã thay đổi. Kiểm tra số tiền được cộng rồi gửi lại.", StatusCodes.Status409Conflict);
+
+        await using var command = new SqlCommand("""
+            INSERT INTO dbo.TopUp_Requests (Customer_ID, Amount, Note, Idempotency_Key, Bonus_Amount, Combo_ID, Promotion_Name)
+            OUTPUT inserted.TopUp_ID, inserted.Requested_At
+            VALUES (@customerId, @amount, @note, @key, @bonus, @comboId, @promotionName)
+            """, connection, transaction);
+        command.Parameters.AddWithValue("@customerId", identity.CustomerId.Value);
+        command.Parameters.AddWithValue("@amount", request.Amount);
+        command.Parameters.AddWithValue("@note", (object?)request.Note?.Trim() ?? DBNull.Value);
+        command.Parameters.AddWithValue("@key", (object?)request.IdempotencyKey ?? DBNull.Value);
+        command.Parameters.AddWithValue("@bonus", bonus);
+        command.Parameters.AddWithValue("@comboId", (object?)comboId ?? DBNull.Value);
+        command.Parameters.AddWithValue("@promotionName", (object?)promotionName ?? DBNull.Value);
+        await using var created = await command.ExecuteReaderAsync(ct);
+        await created.ReadAsync(ct);
+        var item = new TopupDto(CafeRepository.Id("topup", created.GetInt32(0)), CafeRepository.Id("c", identity.CustomerId.Value),
+            request.Amount, "Pending", request.Note?.Trim() ?? "", created.GetDateTime(1), BonusAmount: bonus, PromotionName: promotionName);
+        await created.CloseAsync();
+        await transaction.CommitAsync(ct);
+
+        string customerName = string.IsNullOrWhiteSpace(identity.Username) ? "Khách hàng" : identity.Username;
+        string? computerCode = null;
         try
         {
-            await using var command = new SqlCommand("""
-                INSERT INTO dbo.TopUp_Requests (Customer_ID, Amount, Note, Idempotency_Key) OUTPUT inserted.TopUp_ID, inserted.Requested_At
-                VALUES (@customerId, @amount, @note, @key)
+            await using var infoCmd = new SqlCommand("""
+                SELECT c.Full_Name, pc.Computer_Code
+                FROM dbo.Customers c
+                LEFT JOIN dbo.Usage_Sessions s ON s.Customer_ID = c.Customer_ID AND s.Status = 'Active'
+                LEFT JOIN dbo.Computers pc ON pc.Computer_ID = s.Computer_ID
+                WHERE c.Customer_ID = @cid
                 """, connection);
-            command.Parameters.AddWithValue("@customerId", identity.CustomerId.Value); command.Parameters.AddWithValue("@amount", request.Amount); command.Parameters.AddWithValue("@note", (object?)request.Note?.Trim() ?? DBNull.Value); command.Parameters.AddWithValue("@key", (object?)request.IdempotencyKey ?? DBNull.Value);
-            await using var reader = await command.ExecuteReaderAsync(ct); await reader.ReadAsync(ct);
-            var item = new TopupDto(CafeRepository.Id("topup", reader.GetInt32(0)), CafeRepository.Id("c", identity.CustomerId.Value), request.Amount, "Pending", request.Note?.Trim() ?? "", reader.GetDateTime(1));
-            await reader.CloseAsync();
-
-            string customerName = string.IsNullOrWhiteSpace(identity.Username) ? "Khách hàng" : identity.Username;
-            string? computerCode = null;
-            try
+            infoCmd.Parameters.AddWithValue("@cid", identity.CustomerId.Value);
+            await using var infoReader = await infoCmd.ExecuteReaderAsync(ct);
+            if (await infoReader.ReadAsync(ct))
             {
-                await using var infoCmd = new SqlCommand("""
-                    SELECT c.Full_Name, pc.Computer_Code
-                    FROM dbo.Customers c
-                    LEFT JOIN dbo.Usage_Sessions s ON s.Customer_ID = c.Customer_ID AND s.Status = 'Active'
-                    LEFT JOIN dbo.Computers pc ON pc.Computer_ID = s.Computer_ID
-                    WHERE c.Customer_ID = @cid
-                    """, connection);
-                infoCmd.Parameters.AddWithValue("@cid", identity.CustomerId.Value);
-                await using var infoReader = await infoCmd.ExecuteReaderAsync(ct);
-                if (await infoReader.ReadAsync(ct))
-                {
-                    customerName = infoReader.IsDBNull(0) ? customerName : infoReader.GetString(0);
-                    computerCode = infoReader.IsDBNull(1) ? null : infoReader.GetString(1);
-                }
+                customerName = infoReader.IsDBNull(0) ? customerName : infoReader.GetString(0);
+                computerCode = infoReader.IsDBNull(1) ? null : infoReader.GetString(1);
             }
-            catch { }
-
-            var noteStr = request.Note?.Trim() ?? "";
-            var isTransfer = noteStr.Contains("Chuyển khoản", StringComparison.OrdinalIgnoreCase) || noteStr.Contains("VietQR", StringComparison.OrdinalIgnoreCase);
-            var paymentMethod = isTransfer ? "Transfer" : "Cash";
-
-            await NotifyAsync("TopupRequested", item.Id, new
-            {
-                topupId = item.Id,
-                customerId = item.CustomerId,
-                customerName,
-                computerCode,
-                amount = item.Amount,
-                paymentMethod,
-                note = item.Note,
-                createdAt = item.CreatedAt
-            }, ct);
-            return OperationResult<object>.Ok(item);
         }
-        catch (SqlException exception) when (exception.Number is 2601 or 2627)
+        catch { }
+
+        var noteStr = request.Note?.Trim() ?? "";
+        var isTransfer = noteStr.Contains("Chuyển khoản", StringComparison.OrdinalIgnoreCase) || noteStr.Contains("VietQR", StringComparison.OrdinalIgnoreCase);
+        var paymentMethod = isTransfer ? "Transfer" : "Cash";
+
+        await NotifyAsync("TopupRequested", item.Id, new
         {
-            await using var duplicate = new SqlCommand("SELECT TopUp_ID, Amount, Status, Note, Requested_At FROM dbo.TopUp_Requests WHERE Customer_ID = @customerId AND Idempotency_Key = @key", connection);
-            duplicate.Parameters.AddWithValue("@customerId", identity.CustomerId.Value); duplicate.Parameters.AddWithValue("@key", request.IdempotencyKey ?? "");
-            await using var reader = await duplicate.ExecuteReaderAsync(ct);
-            if (await reader.ReadAsync(ct)) return OperationResult<object>.Ok(new TopupDto(CafeRepository.Id("topup", reader.GetInt32(0)), CafeRepository.Id("c", identity.CustomerId.Value), reader.GetDecimal(1), reader.GetString(2), reader.IsDBNull(3) ? "" : reader.GetString(3), reader.GetDateTime(4)));
-            throw;
-        }
+            topupId = item.Id,
+            customerId = item.CustomerId,
+            customerName,
+            computerCode,
+            amount = item.Amount,
+            bonusAmount = item.BonusAmount,
+            paymentMethod,
+            note = item.Note,
+            createdAt = item.CreatedAt
+        }, ct);
+        return OperationResult<object>.Ok(item);
     }
 
     public async Task<OperationResult<object>> DecideTopupAsync(IdentityContext identity, string id, DecisionRequest request, CancellationToken ct)
@@ -253,22 +306,35 @@ public sealed class BusinessService(SqlConnectionFactory connections, IHubContex
         if (request.Status is not ("Approved" or "Rejected")) return OperationResult<object>.Fail("VALIDATION_ERROR", "Trạng thái phải là Approved hoặc Rejected.");
         var topupId = TryId(id, "topup"); if (topupId is null) return OperationResult<object>.Fail("NOT_FOUND", "Không tìm thấy yêu cầu nạp.", StatusCodes.Status404NotFound);
         await using var connection = await connections.OpenAsync(ct); await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.Serializable, ct);
-        await using var find = new SqlCommand("SELECT Customer_ID, Amount, Status FROM dbo.TopUp_Requests WITH (UPDLOCK, HOLDLOCK) WHERE TopUp_ID = @id", connection, (SqlTransaction)transaction);
+        await using var find = new SqlCommand("SELECT Customer_ID, Amount, Status, Bonus_Amount, Combo_ID FROM dbo.TopUp_Requests WITH (UPDLOCK, HOLDLOCK) WHERE TopUp_ID = @id", connection, (SqlTransaction)transaction);
         find.Parameters.AddWithValue("@id", topupId.Value); await using var reader = await find.ExecuteReaderAsync(ct);
         if (!await reader.ReadAsync(ct)) return await Rollback(transaction, OperationResult<object>.Fail("NOT_FOUND", "Không tìm thấy yêu cầu nạp.", StatusCodes.Status404NotFound), ct);
-        var customerId = reader.GetInt32(0); var amount = reader.GetDecimal(1); var status = reader.GetString(2); await reader.CloseAsync();
+        var customerId = reader.GetInt32(0); var amount = reader.GetDecimal(1); var status = reader.GetString(2);
+        var bonus = reader.GetDecimal(3); int? comboId = reader.IsDBNull(4) ? null : reader.GetInt32(4); await reader.CloseAsync();
         if (status != "Pending") return await Rollback(transaction, OperationResult<object>.Fail("ALREADY_PROCESSED", "Yêu cầu này đã được xử lý.", StatusCodes.Status409Conflict), ct);
         int? transactionId = null;
         if (request.Status == "Approved")
         {
-            await using var ledger = new SqlCommand("INSERT INTO dbo.Transactions (Customer_ID, Processed_By, Trans_Type, Amount, Trans_Date) VALUES (@customerId, @employeeId, 'TopUp', @amount, SYSUTCDATETIME()); SELECT CAST(SCOPE_IDENTITY() AS int);", connection, (SqlTransaction)transaction);
-            ledger.Parameters.AddWithValue("@customerId", customerId); ledger.Parameters.AddWithValue("@employeeId", (object?)identity.EmployeeId ?? DBNull.Value); ledger.Parameters.AddWithValue("@amount", amount);
+            await using var ledger = new SqlCommand("""
+                INSERT INTO dbo.Transactions (Customer_ID, Processed_By, Trans_Type, Amount, Combo_ID, Topup_Bonus, Trans_Date)
+                VALUES (@customerId, @employeeId, 'TopUp', @amount, @comboId, @bonus, SYSUTCDATETIME());
+                DECLARE @transactionId INT = CAST(SCOPE_IDENTITY() AS int);
+                UPDATE dbo.TopUp_Receipts SET Bonus_Amount = @bonus WHERE Transaction_ID = @transactionId;
+                IF NOT EXISTS (SELECT 1 FROM sys.triggers WHERE name = 'TR_Sync_Customer_Balance' AND is_disabled = 0)
+                    UPDATE dbo.Customers SET Balance = Balance + @amount + @bonus WHERE Customer_ID = @customerId;
+                SELECT @transactionId;
+                """, connection, (SqlTransaction)transaction);
+            ledger.Parameters.AddWithValue("@customerId", customerId);
+            ledger.Parameters.AddWithValue("@employeeId", (object?)identity.EmployeeId ?? DBNull.Value);
+            ledger.Parameters.AddWithValue("@amount", amount);
+            ledger.Parameters.AddWithValue("@comboId", (object?)comboId ?? DBNull.Value);
+            ledger.Parameters.AddWithValue("@bonus", bonus);
             transactionId = Convert.ToInt32(await ledger.ExecuteScalarAsync(ct));
         }
         await using var update = new SqlCommand("UPDATE dbo.TopUp_Requests SET Status = @status, Decided_At = SYSUTCDATETIME(), Decided_By = @employeeId, Transaction_ID = @transactionId WHERE TopUp_ID = @id", connection, (SqlTransaction)transaction);
         update.Parameters.AddWithValue("@status", request.Status); update.Parameters.AddWithValue("@employeeId", (object?)identity.EmployeeId ?? DBNull.Value); update.Parameters.AddWithValue("@transactionId", (object?)transactionId ?? DBNull.Value); update.Parameters.AddWithValue("@id", topupId.Value);
         await update.ExecuteNonQueryAsync(ct); await transaction.CommitAsync(ct);
-        var result = new { id, customerId = CafeRepository.Id("c", customerId), amount, status = request.Status };
+        var result = new { id, customerId = CafeRepository.Id("c", customerId), amount, bonusAmount = bonus, status = request.Status };
         await NotifyAsync("TopupDecided", id, result, ct); if (request.Status == "Approved") await NotifyAsync("BalanceChanged", CafeRepository.Id("c", customerId), new { customerId = CafeRepository.Id("c", customerId) }, ct);
         return OperationResult<object>.Ok(result);
     }
@@ -434,14 +500,17 @@ public sealed class BusinessService(SqlConnectionFactory connections, IHubContex
         await using var session = new SqlCommand("SELECT COUNT(*) FROM dbo.Usage_Sessions WITH (UPDLOCK, HOLDLOCK) WHERE Customer_ID = @customerId AND Computer_ID = @computerId AND Status = 'Active'", connection, (SqlTransaction)transaction);
         session.Parameters.AddWithValue("@customerId", identity.CustomerId.Value); session.Parameters.AddWithValue("@computerId", computerId.Value);
         if (Convert.ToInt32(await session.ExecuteScalarAsync(ct)) == 0) return await Rollback(transaction, OperationResult<object>.Fail("NO_ACTIVE_SESSION", "Cần có phiên đang hoạt động trên máy này để đặt món.", StatusCodes.Status409Conflict), ct);
+        var promotions = await PromotionRepository.ReadAsync(connection, (SqlTransaction)transaction, true, ct);
         var lines = new List<(int ProductId, string Name, int Quantity, decimal Price)>();
         foreach (var item in request.Items)
         {
             var productId = TryId(item.ProductId, "p"); if (productId is null) return await Rollback(transaction, OperationResult<object>.Fail("VALIDATION_ERROR", "Sản phẩm không hợp lệ."), ct);
-            await using var product = new SqlCommand("SELECT Product_Name, Price, Stock_Quantity, Status FROM dbo.Products WITH (UPDLOCK, HOLDLOCK) WHERE Product_ID = @id", connection, (SqlTransaction)transaction);
+            await using var product = new SqlCommand("SELECT Product_Name, Price, Stock_Quantity, Status, Category_ID FROM dbo.Products WITH (UPDLOCK, HOLDLOCK) WHERE Product_ID = @id", connection, (SqlTransaction)transaction);
             product.Parameters.AddWithValue("@id", productId.Value); await using var reader = await product.ExecuteReaderAsync(ct);
             if (!await reader.ReadAsync(ct) || reader.GetString(3) != "Active") return await Rollback(transaction, OperationResult<object>.Fail("NOT_FOUND", "Sản phẩm không còn phục vụ.", StatusCodes.Status404NotFound), ct);
             var price = reader.GetDecimal(1); if (reader.GetInt32(2) < item.Quantity) return await Rollback(transaction, OperationResult<object>.Fail("OUT_OF_STOCK", "Sản phẩm không đủ tồn kho.", StatusCodes.Status409Conflict), ct);
+            var promotion = Promotion.BestForProduct(promotions, CafeRepository.Id("p", productId.Value), CafeRepository.Id("cat", reader.GetInt32(4)));
+            price -= promotion?.Apply(price) ?? 0;
             if (item.ExpectedUnitPrice is not null && item.ExpectedUnitPrice != price) return await Rollback(transaction, OperationResult<object>.Fail("PRICE_CHANGED", "Giá món đã thay đổi.", StatusCodes.Status409Conflict), ct);
             lines.Add((productId.Value, reader.GetString(0), item.Quantity, price));
         }
@@ -466,20 +535,23 @@ public sealed class BusinessService(SqlConnectionFactory connections, IHubContex
             await using var detail = new SqlCommand("INSERT INTO dbo.Order_Details (Order_ID, Product_ID, Quantity, Unit_Price) VALUES (@orderId, @productId, @quantity, @price)", connection, (SqlTransaction)transaction);
             detail.Parameters.AddWithValue("@orderId", orderId); detail.Parameters.AddWithValue("@productId", line.ProductId); detail.Parameters.AddWithValue("@quantity", line.Quantity); detail.Parameters.AddWithValue("@price", line.Price); await detail.ExecuteNonQueryAsync(ct);
         }
-        await using var ledger = new SqlCommand("INSERT INTO dbo.Transactions (Customer_ID, Order_ID, Trans_Type, Amount, Trans_Date) VALUES (@customerId, @orderId, 'FoodOrder', @amount, SYSUTCDATETIME())", connection, (SqlTransaction)transaction);
-        ledger.Parameters.AddWithValue("@customerId", identity.CustomerId.Value); ledger.Parameters.AddWithValue("@orderId", orderId); ledger.Parameters.AddWithValue("@amount", total); await ledger.ExecuteNonQueryAsync(ct);
+        if (total > 0)
+        {
+            await using var ledger = new SqlCommand("INSERT INTO dbo.Transactions (Customer_ID, Order_ID, Trans_Type, Amount, Trans_Date) VALUES (@customerId, @orderId, 'FoodOrder', @amount, SYSUTCDATETIME())", connection, (SqlTransaction)transaction);
+            ledger.Parameters.AddWithValue("@customerId", identity.CustomerId.Value); ledger.Parameters.AddWithValue("@orderId", orderId); ledger.Parameters.AddWithValue("@amount", total); await ledger.ExecuteNonQueryAsync(ct);
 
-        await using var syncBalance = new SqlCommand("""
-            IF NOT EXISTS (SELECT 1 FROM sys.triggers WHERE name = 'TR_Sync_Customer_Balance' AND is_disabled = 0)
-            BEGIN
-                UPDATE dbo.Customers
-                SET Balance = CASE WHEN Balance >= @amount THEN Balance - @amount ELSE 0 END
-                WHERE Customer_ID = @customerId;
-            END
-            """, connection, (SqlTransaction)transaction);
-        syncBalance.Parameters.AddWithValue("@customerId", identity.CustomerId.Value);
-        syncBalance.Parameters.AddWithValue("@amount", total);
-        await syncBalance.ExecuteNonQueryAsync(ct);
+            await using var syncBalance = new SqlCommand("""
+                IF NOT EXISTS (SELECT 1 FROM sys.triggers WHERE name = 'TR_Sync_Customer_Balance' AND is_disabled = 0)
+                BEGIN
+                    UPDATE dbo.Customers
+                    SET Balance = CASE WHEN Balance >= @amount THEN Balance - @amount ELSE 0 END
+                    WHERE Customer_ID = @customerId;
+                END
+                """, connection, (SqlTransaction)transaction);
+            syncBalance.Parameters.AddWithValue("@customerId", identity.CustomerId.Value);
+            syncBalance.Parameters.AddWithValue("@amount", total);
+            await syncBalance.ExecuteNonQueryAsync(ct);
+        }
         var result = new OrderDto(CafeRepository.Id("order", orderId), CafeRepository.Id("c", identity.CustomerId.Value), request.ComputerId, lines.Select(x => new OrderItemDto(CafeRepository.Id("p", x.ProductId), x.Name, x.Quantity, x.Price)).ToList(), total, "Pending", request.Note?.Trim() ?? "", createdAt);
         if (request.IdempotencyKey is not null)
         {
@@ -501,25 +573,29 @@ public sealed class BusinessService(SqlConnectionFactory connections, IHubContex
         var customerId = reader.GetInt32(0); var current = reader.GetString(1); var total = reader.GetDecimal(2); await reader.CloseAsync();
         var allowed = identity.IsOperator ? (current == "Pending" && request.Status is "Preparing" or "Cancelled") || (current == "Preparing" && request.Status is "Served" or "Cancelled") : identity.CustomerId == customerId && current == "Pending" && request.Status == "Cancelled";
         if (!allowed) return await Rollback(transaction, OperationResult<object>.Fail("INVALID_TRANSITION", "Không thể chuyển trạng thái đơn theo yêu cầu.", StatusCodes.Status409Conflict), ct);
-        await using var update = new SqlCommand("UPDATE dbo.Orders SET Status = @status WHERE Order_ID = @id", connection, (SqlTransaction)transaction); update.Parameters.AddWithValue("@status", request.Status); update.Parameters.AddWithValue("@id", orderId.Value); await update.ExecuteNonQueryAsync(ct);
+        await using var update = new SqlCommand("UPDATE dbo.Orders SET Status = @status, Served_At = CASE WHEN @status = 'Served' THEN SYSUTCDATETIME() ELSE Served_At END, Employee_ID = COALESCE(@employeeId, Employee_ID) WHERE Order_ID = @id", connection, (SqlTransaction)transaction); update.Parameters.AddWithValue("@employeeId", (object?)identity.EmployeeId ?? DBNull.Value); update.Parameters.AddWithValue("@status", request.Status); update.Parameters.AddWithValue("@id", orderId.Value); await update.ExecuteNonQueryAsync(ct);
         if (request.Status == "Cancelled")
         {
             await using var restore = new SqlCommand("UPDATE p SET Stock_Quantity = Stock_Quantity + d.Quantity FROM dbo.Products p JOIN dbo.Order_Details d ON d.Product_ID = p.Product_ID WHERE d.Order_ID = @orderId", connection, (SqlTransaction)transaction); restore.Parameters.AddWithValue("@orderId", orderId.Value); await restore.ExecuteNonQueryAsync(ct);
-            await using var refund = new SqlCommand("IF NOT EXISTS (SELECT 1 FROM dbo.Transactions WHERE Order_ID = @orderId AND Trans_Type = 'Refund') INSERT INTO dbo.Transactions (Customer_ID, Order_ID, Trans_Type, Amount, Trans_Date) VALUES (@customerId, @orderId, 'Refund', @amount, SYSUTCDATETIME())", connection, (SqlTransaction)transaction); refund.Parameters.AddWithValue("@customerId", customerId); refund.Parameters.AddWithValue("@orderId", orderId.Value); refund.Parameters.AddWithValue("@amount", total); await refund.ExecuteNonQueryAsync(ct);
+            if (total > 0)
+            {
+                await using var refund = new SqlCommand("IF NOT EXISTS (SELECT 1 FROM dbo.Transactions WHERE Order_ID = @orderId AND Trans_Type = 'Refund') INSERT INTO dbo.Transactions (Customer_ID, Order_ID, Trans_Type, Amount, Trans_Date) VALUES (@customerId, @orderId, 'Refund', @amount, SYSUTCDATETIME())", connection, (SqlTransaction)transaction); refund.Parameters.AddWithValue("@customerId", customerId); refund.Parameters.AddWithValue("@orderId", orderId.Value); refund.Parameters.AddWithValue("@amount", total); await refund.ExecuteNonQueryAsync(ct);
 
-            await using var syncBalance = new SqlCommand("""
-                IF NOT EXISTS (SELECT 1 FROM sys.triggers WHERE name = 'TR_Sync_Customer_Balance' AND is_disabled = 0)
-                BEGIN
-                    UPDATE dbo.Customers
-                    SET Balance = Balance + @amount
-                    WHERE Customer_ID = @customerId;
-                END
-                """, connection, (SqlTransaction)transaction);
-            syncBalance.Parameters.AddWithValue("@customerId", customerId);
-            syncBalance.Parameters.AddWithValue("@amount", total);
-            await syncBalance.ExecuteNonQueryAsync(ct);
+                await using var syncBalance = new SqlCommand("""
+                    IF NOT EXISTS (SELECT 1 FROM sys.triggers WHERE name = 'TR_Sync_Customer_Balance' AND is_disabled = 0)
+                    BEGIN
+                        UPDATE dbo.Customers
+                        SET Balance = Balance + @amount
+                        WHERE Customer_ID = @customerId;
+                    END
+                    """, connection, (SqlTransaction)transaction);
+                syncBalance.Parameters.AddWithValue("@customerId", customerId);
+                syncBalance.Parameters.AddWithValue("@amount", total);
+                await syncBalance.ExecuteNonQueryAsync(ct);
+            }
         }
         await transaction.CommitAsync(ct); await NotifyAsync("OrderChanged", id, new { orderId = id, status = request.Status }, ct);
+        if (request.Status == "Cancelled") await NotifyAsync("BalanceChanged", CafeRepository.Id("c", customerId), new { customerId = CafeRepository.Id("c", customerId) }, ct);
         return OperationResult<object>.Ok(new { id, status = request.Status });
     }
 

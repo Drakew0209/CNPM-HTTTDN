@@ -3,6 +3,14 @@ import { clone, resources, roles, vietnamDate, type ApiResponse, type AuthUser, 
 export { createSeed } from './seed';
 export type { ApiResponse, AuthUser, EngineOptions, Resource, Role, Row, Workspace } from './types';
 
+const combos = [
+  { id: 'combo-001', name: 'Combo Đêm 50k (+15k)', price: 50000, bonusBalance: 15000, totalValue: 65000, isActive: true },
+  { id: 'combo-002', name: 'Combo Sinh Viên 100k (+35k)', price: 100000, bonusBalance: 35000, totalValue: 135000, isActive: true },
+  { id: 'combo-003', name: 'Combo Chiến Thần 200k (+80k)', price: 200000, bonusBalance: 80000, totalValue: 280000, isActive: true },
+  { id: 'combo-004', name: 'Combo Đại Gia 500k (+250k)', price: 500000, bonusBalance: 250000, totalValue: 750000, isActive: true },
+  { id: 'combo-005', name: 'Nạp 50k tặng 20k', price: 50000, bonusBalance: 20000, totalValue: 70000, isActive: true },
+];
+
 const managers: Role[] = ['Owner', 'Manager'];
 const operators: Role[] = ['Owner', 'Manager', 'Cashier'];
 const readable: Record<Role, readonly Resource[]> = {
@@ -63,6 +71,18 @@ export function createMockEngine(options: EngineOptions = {}) {
   const state = clone(options.seed ?? createSeed(now()));
   const credentials = new Map<string, string>([...state.accounts, ...state.customers].map(row => [row.username.toLowerCase(), 'Demo@123']));
   const tokens = new Map<string, { username: string }>();
+  type MockPromotion = { id: number; code: string; name: string; scope: string; percent: number; targetIds: string[]; createdAt: string; stoppedAt: string | null };
+  const promotions: MockPromotion[] = [];
+  const bestPromotion = (matches: (promotion: MockPromotion) => boolean) =>
+    promotions.filter(p => !p.stoppedAt && matches(p)).sort((a, b) => b.percent - a.percent || b.id - a.id)[0];
+  const topupPromotion = () => bestPromotion(p => p.scope === 'Topup');
+  const matchesProduct = (targets: string[], row: Row) => targets.includes(row.categoryId) || targets.includes(row.id);
+  const pricedProduct = (row: Row) => {
+    const promotion = bestPromotion(p => p.scope !== 'Topup' && matchesProduct(p.targetIds, row));
+    return promotion ? { ...row, originalPrice: row.price,
+      price: promotion.percent === 100 ? 0 : row.price - Math.floor(row.price * promotion.percent / 100),
+      promotionName: promotion.name } : row;
+  };
   const idempotency = new Map<string, { fingerprint: string; response: ApiResponse }>();
   let sequence = 0;
   const id = (prefix: string) => `${prefix}-${now().getTime().toString(36)}-${++sequence}`;
@@ -101,7 +121,7 @@ export function createMockEngine(options: EngineOptions = {}) {
     if (user.role === 'Staff' && resource !== 'shifts') rows = rows.filter(row => resource === 'employees' ? row.id === user.id : row.employeeId === user.id);
     if (user.role === 'Customer') {
       if (resource === 'customers') rows = rows.filter(row => row.id === user.id);
-      else if (resource === 'products') rows = rows.filter(row => row.active);
+      else if (resource === 'products') rows = rows.filter(row => row.active).map(pricedProduct);
       else if (resource === 'surveys') rows = rows.filter(row => row.status !== 'Draft' && row.customerIds.includes(user.id)).map(row => ({ ...row, customerIds: [user.id], responses: row.responses.filter((response: any) => response.customerId === user.id) }));
       else if (resource === 'computers') rows = rows.map(row => { const safe = { ...row }; if (safe.customerId !== user.id) { delete safe.customerId; delete safe.sessionId; } return safe; });
       else if (!['categories'].includes(resource)) rows = rows.filter(row => row.customerId === user.id);
@@ -239,7 +259,6 @@ export function createMockEngine(options: EngineOptions = {}) {
       if (resource === 'suppliers') { row.active = false; return ok(row); }
       if (resource === 'shifts' && state.schedules.some(s => s.shiftId === row.id)) fail(409, 'IN_USE', 'Ca đang có lịch phân công.');
       if (resource === 'schedules' && state.attendance.some(a => a.scheduleId === row.id)) fail(409, 'HAS_HISTORY', 'Lịch đã có chấm công.');
-      if (resource === 'surveys' && row.status !== 'Draft') fail(409, 'SURVEY_PUBLISHED', 'Chỉ xóa khảo sát nháp.');
       state[resource] = state[resource].filter(item => item.id !== row.id); return ok({ id: row.id, deleted: true });
     }
     if (method === 'PATCH') {
@@ -325,14 +344,88 @@ export function createMockEngine(options: EngineOptions = {}) {
       if (credentials.get(user.username.toLowerCase()) !== input.currentPassword) fail(422, 'INVALID_PASSWORD', 'Mật khẩu hiện tại không đúng.', { currentPassword: 'Mật khẩu không đúng.' });
       requireValue(input.currentPassword !== input.newPassword, 'Mật khẩu mới phải khác mật khẩu cũ.', 'newPassword'); credentials.set(user.username.toLowerCase(), input.newPassword); return ok({ changed: true });
     }
-    if (path === '/workspace' && method === 'GET') return ok(Object.fromEntries(resources.map(resource => [resource, view(user!, resource)])));
-    if (path === '/combos' && method === 'GET') {
-      return ok([
-        { id: 'combo-001', name: 'Combo Đêm 50k (+15k)', price: 50000, bonusBalance: 15000, totalValue: 65000, isActive: true },
-        { id: 'combo-002', name: 'Combo Sinh Viên 100k (+35k)', price: 100000, bonusBalance: 35000, totalValue: 135000, isActive: true },
-        { id: 'combo-003', name: 'Combo Chiến Thần 200k (+80k)', price: 200000, bonusBalance: 80000, totalValue: 280000, isActive: true },
-        { id: 'combo-004', name: 'Combo Đại Gia 500k (+250k)', price: 500000, bonusBalance: 250000, totalValue: 750000, isActive: true },
-      ]);
+    if (path === '/material-receipts') {
+      allow(user.role, managers);
+      if (method === 'GET') return ok(state['material-receipts']);
+      if (method === 'POST') {
+        whitelist(input, ['supplierId', 'newSupplier', 'note', 'items']);
+        requireValue(Boolean(input.supplierId) !== Boolean(input.newSupplier), 'Chọn nhà cung cấp có sẵn hoặc nhập mới.');
+        requireValue(Array.isArray(input.items) && input.items.length > 0 && input.items.length <= 100, 'Phiếu cần từ 1 đến 100 dòng.');
+        const note = input.note ? text(input.note, 'note', 500) : '';
+        const seen = new Set<string>();
+        const items = input.items.map((raw: unknown) => {
+          const line = object(raw); const material = find('materials', text(line.materialId, 'materialId'));
+          requireValue(material.status === 'Active' && !seen.has(material.id), 'NVL ngừng hoạt động hoặc trùng mã.'); seen.add(material.id);
+          for (const key of ['quantity', 'unitCost']) requireValue(typeof line[key] === 'number' && Number.isFinite(line[key]) && line[key] >= (key === 'quantity' ? 0.01 : 0) && line[key] <= 9999999999.99 && Math.abs(Math.round(line[key] * 100) - line[key] * 100) < 0.0001, 'Số lượng/đơn giá không hợp lệ.');
+          requireValue(material.stockQuantity + line.quantity <= 9999999999.99, 'Tồn kho vượt giới hạn.');
+          return { materialId: material.id, code: material.code, name: material.name, unit: material.unit, quantity: line.quantity, unitCost: line.unitCost };
+        });
+        let supplier: Row;
+        if (input.newSupplier) {
+          const data = object(input.newSupplier); const name = text(data.name, 'name', 100), phone = text(data.phone, 'phone', 15, 9);
+          requireValue(/^[0-9+ ()-]{9,15}$/.test(phone), 'Điện thoại không hợp lệ.');
+          const email = data.email ? text(data.email, 'email', 100) : '', address = data.address ? text(data.address, 'address', 255) : '';
+          requireValue(!email || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), 'Email không hợp lệ.');
+          supplier = { id: id('supplier'), name, phone, email, address, active: true };
+        } else { supplier = find('suppliers', input.supplierId); requireValue(supplier.active !== false, 'Nhà cung cấp ngừng hoạt động.'); }
+        // Mutate only after every line and supplier field passed validation.
+        if (input.newSupplier) state.suppliers.push(supplier);
+        const receipt = { id: id('PN-NVL'), supplierName: supplier.name, createdBy: user.fullName, createdAt: stamp(), note, items };
+        for (const line of items) { const m = find('materials', line.materialId); m.stockQuantity += line.quantity; m.unitCost = line.unitCost; m.supplierId = supplier.id; m.supplierName = supplier.name; }
+        state['material-receipts'].unshift(receipt); return ok(receipt, 201);
+      }
+      fail(405, 'METHOD_NOT_ALLOWED', 'Phiếu nhập đã lưu không được sửa.');
+    }
+    if (path === '/workspace' && method === 'GET') return ok({
+      ...Object.fromEntries(resources.map(resource => [resource, view(user!, resource)])),
+      topupPromotion: user.role === 'Customer' ? topupPromotion() : null,
+    });
+    if (path === '/combos' && method === 'GET') return ok(combos);
+    if (path === '/promotions' && method === 'GET') {
+      allow(user.role, ['Admin', ...managers]);
+      return ok(promotions);
+    }
+    const updatePromotion = /^[/]promotions[/]([0-9]+)$/.exec(path);
+    if ((path === '/promotions' && method === 'POST') || (updatePromotion && method === 'PATCH')) {
+      allow(user.role, ['Admin', ...managers]);
+      const current = updatePromotion
+        ? promotions.find(p => p.id === Number(updatePromotion[1])) ?? fail(404, 'NOT_FOUND', 'Không tìm thấy khuyến mãi.')
+        : undefined;
+      if (current?.stoppedAt) fail(409, 'PROMOTION_STOPPED', 'Phiếu đã dừng phát hành.');
+      whitelist(input, ['name', 'scope', 'percent', 'targetIds']);
+      const name = text(input.name, 'name', 150);
+      const scope = enumValue(input.scope, 'scope', ['Topup', 'Category', 'Product', 'Food']);
+      const percent = integer(input.percent, 'percent', 1, 100);
+      const targets = input.targetIds ?? [];
+      requireValue(Array.isArray(targets), 'Đối tượng áp dụng không hợp lệ.');
+      const targetIds = [...new Set<string>(targets)];
+      const valid = [
+        ...(scope === 'Product' ? [] : state.categories),
+        ...(scope === 'Category' ? [] : state.products.filter(row => row.active || current?.targetIds.includes(row.id))),
+      ];
+      requireValue(scope === 'Topup' ? targetIds.length === 0
+        : targetIds.length > 0 && targetIds.every(id => valid.some(row => row.id === id)),
+        'Đối tượng áp dụng không hợp lệ.');
+      if (scope !== 'Topup') {
+        for (const other of promotions.filter(p => p.id !== current?.id && !p.stoppedAt && p.scope !== 'Topup')) {
+          const overlap = state.products.find(p => matchesProduct(targetIds, p) && matchesProduct(other.targetIds, p))
+            ?? state.categories.find(row => targetIds.includes(row.id) && other.targetIds.includes(row.id));
+          if (overlap) fail(409, 'PROMOTION_OVERLAP', `«${overlap.name}» đã nằm trong phiếu ${other.code} – ${other.name} đang phát hành.`);
+        }
+      }
+      const id = current?.id ?? promotions.length + 1;
+      const changes = { name, scope, percent, targetIds };
+      if (current) Object.assign(current, changes);
+      else promotions.unshift({ id, code: `KM-${String(id).padStart(6, '0')}`, ...changes, createdAt: stamp(), stoppedAt: null });
+      return ok({ id });
+    }
+    const stopPromotion = /^[/]promotions[/]([0-9]+)[/]stop$/.exec(path);
+    if (stopPromotion && method === 'POST') {
+      allow(user.role, ['Admin', ...managers]);
+      const id = Number(stopPromotion[1]);
+      const promotion = promotions.find(row => row.id === id) ?? fail(404, 'NOT_FOUND', 'Không tìm thấy khuyến mãi.');
+      promotion.stoppedAt ??= stamp();
+      return ok({ id });
     }
     if (path === '/payroll/calculate-month' && method === 'POST') {
       allow(user.role, managers);
@@ -387,7 +480,7 @@ export function createMockEngine(options: EngineOptions = {}) {
       if (resource === 'topups' && action === 'decision') {
         allow(user.role, operators); whitelist(input, ['status']); enumValue(input.status, 'status', ['Approved', 'Rejected']);
         if (row.status !== 'Pending') fail(409, 'ALREADY_PROCESSED', 'Yêu cầu nạp đã được xử lý.');
-        if (input.status === 'Approved') { const customer = find('customers', row.customerId); requireValue(Number.isSafeInteger(customer.balance + row.amount), 'Số dư vượt giới hạn.'); transaction(customer.id, 'TopUp', row.amount, row.id); customer.balance += row.amount; }
+        if (input.status === 'Approved') { const customer = find('customers', row.customerId); requireValue(Number.isSafeInteger(customer.balance + row.amount + (row.bonusAmount ?? 0)), 'Số dư vượt giới hạn.'); transaction(customer.id, 'TopUp', row.amount, row.id); customer.balance += row.amount + (row.bonusAmount ?? 0); }
         row.status = input.status; return ok(row);
       }
       if (resource === 'orders' && action === 'transition') {
@@ -399,7 +492,8 @@ export function createMockEngine(options: EngineOptions = {}) {
           const customer = find('customers', row.customerId);
           requireValue(Number.isSafeInteger(customer.balance + row.total), 'Số dư vượt giới hạn.');
           const restock = row.items.map((item: any) => { const product = find('products', item.productId); requireValue(Number.isSafeInteger(product.stock + item.quantity), 'Tồn kho vượt giới hạn.'); return { product, quantity: item.quantity }; });
-          transaction(customer.id, 'Refund', row.total, row.id); customer.balance += row.total;
+          if (row.total > 0) transaction(customer.id, 'Refund', row.total, row.id);
+          customer.balance += row.total;
           for (const item of restock) item.product.stock += item.quantity;
         }
         row.status = input.status; return ok(row);
@@ -418,9 +512,9 @@ export function createMockEngine(options: EngineOptions = {}) {
         return ok(row);
       }
       if (resource === 'surveys' && action === 'publish') {
-        allow(user.role, managers); whitelist(input, ['customerIds']); if (row.status !== 'Draft') fail(409, 'SURVEY_PUBLISHED', 'Khảo sát đã được phát.'); requireValue(Array.isArray(input.customerIds) && input.customerIds.length > 0, 'Chọn ít nhất một khách hàng.', 'customerIds');
+        allow(user.role, managers); whitelist(input, ['customerIds']); if (!['Draft', 'Closed'].includes(row.status)) fail(409, 'SURVEY_PUBLISHED', 'Khảo sát đang được phát hành.'); requireValue(Array.isArray(input.customerIds) && input.customerIds.length > 0, 'Chọn ít nhất một khách hàng.', 'customerIds');
         const customerIds = [...new Set(input.customerIds)] as string[]; for (const customerId of customerIds) { const c = find('customers', customerId); requireValue(c.status === 'Active', 'Chỉ phát cho khách đang hoạt động.', 'customerIds'); }
-        row.customerIds = customerIds; row.status = 'Published'; return ok(row);
+        row.customerIds = [...new Set([...row.customerIds, ...customerIds])]; row.status = 'Published'; return ok(row);
       }
       if (resource === 'surveys' && action === 'responses') {
         allow(user.role, ['Customer']); whitelist(input, ['answers']); visible(user, 'surveys', row.id); if (row.status !== 'Published') fail(409, 'SURVEY_CLOSED', 'Khảo sát không nhận câu trả lời.');
@@ -461,8 +555,14 @@ export function createMockEngine(options: EngineOptions = {}) {
     if (rowId && method === 'GET' && !action) return ok(visible(user, resource, rowId));
     if (!rowId && method === 'GET') return list(user, resource, url.searchParams);
     if (!rowId && method === 'POST' && resource === 'topups') {
-      allow(user.role, ['Customer']); whitelist(input, ['amount', 'note', 'idempotencyKey']); integer(input.amount, 'amount', 1000, 10_000_000); const note = text(input.note ?? '', 'note', 2000, 0);
-      const topup = { id: id('topup'), customerId: user.id, amount: input.amount, note, status: 'Pending', createdAt: stamp() }; state.topups.unshift(topup); return ok(topup, 201);
+      allow(user.role, ['Customer']); whitelist(input, ['amount', 'note', 'idempotencyKey', 'comboId', 'expectedBonus']); integer(input.amount, 'amount', 1000, 10_000_000); const note = text(input.note ?? '', 'note', 2000, 0);
+      const combo = combos.find(row => row.id === input.comboId && row.isActive && row.price === input.amount);
+      if (input.comboId != null && !combo) fail(409, 'COMBO_INVALID', 'Combo không còn áp dụng hoặc giá nạp đã thay đổi.');
+      const promotion = combo ? undefined : topupPromotion();
+      const bonusAmount = combo?.bonusBalance ?? Math.floor(input.amount * (promotion?.percent ?? 0) / 100);
+      if (input.expectedBonus != null && input.expectedBonus !== bonusAmount)
+        fail(409, 'PROMOTION_CHANGED', 'Tiền thưởng đã thay đổi.');
+      const topup = { id: id('topup'), customerId: user.id, amount: input.amount, bonusAmount, promotionName: combo?.name ?? promotion?.name, note, status: 'Pending', createdAt: stamp() }; state.topups.unshift(topup); return ok(topup, 201);
     }
     if (!rowId && method === 'POST' && resource === 'orders') {
       allow(user.role, ['Customer']); whitelist(input, ['computerId', 'items', 'note', 'idempotencyKey', 'expectedTotal']);
@@ -474,14 +574,16 @@ export function createMockEngine(options: EngineOptions = {}) {
         const item = object(raw); whitelist(item, ['productId', 'quantity', 'expectedUnitPrice']); const product = find('products', text(item.productId, 'productId'));
         requireValue(!seen.has(product.id), 'Một sản phẩm chỉ được xuất hiện một dòng trong đơn.', 'items'); seen.add(product.id);
         integer(item.quantity, 'quantity', 1, 99); if (!product.active || product.stock < item.quantity) fail(409, 'OUT_OF_STOCK', `Món ${product.name} không đủ hàng.`);
-        if (item.expectedUnitPrice !== undefined && item.expectedUnitPrice !== product.price) fail(409, 'PRICE_CHANGED', `Giá ${product.name} đã thay đổi. Vui lòng tải lại.`);
-        return { productId: product.id, name: product.name, quantity: item.quantity, unitPrice: product.price };
+        const unitPrice = pricedProduct(product).price;
+        if (item.expectedUnitPrice !== undefined && item.expectedUnitPrice !== unitPrice) fail(409, 'PRICE_CHANGED', `Giá ${product.name} đã thay đổi. Vui lòng tải lại.`);
+        return { productId: product.id, name: product.name, quantity: item.quantity, unitPrice };
       });
       const total = items.reduce((sum: number, item: any) => sum + item.unitPrice * item.quantity, 0); requireValue(Number.isSafeInteger(total), 'Tổng tiền vượt giới hạn.');
       if (input.expectedTotal !== undefined && input.expectedTotal !== total) fail(409, 'PRICE_CHANGED', 'Tổng tiền đã thay đổi. Vui lòng xác nhận giá mới.');
       if (customer.balance < total) fail(409, 'INSUFFICIENT_BALANCE', 'Số dư không đủ để đặt món.');
       const note = text(input.note ?? '', 'note', 2000, 0); const order = { id: id('order'), customerId: user.id, computerId: session.computerId, items, total, note, status: 'Pending', createdAt: stamp() };
-      transaction(customer.id, 'FoodOrder', total, order.id); customer.balance -= total; for (const item of items) find('products', item.productId).stock -= item.quantity; state.orders.unshift(order); return ok(order, 201);
+      if (total > 0) transaction(customer.id, 'FoodOrder', total, order.id);
+      customer.balance -= total; for (const item of items) find('products', item.productId).stock -= item.quantity; state.orders.unshift(order); return ok(order, 201);
     }
     if (!rowId && method === 'POST' && resource === 'feedback') {
       allow(user.role, ['Customer']); whitelist(input, ['subject', 'content']); const feedback = { id: id('feedback'), customerId: user.id, subject: text(input.subject, 'subject', 200), content: text(input.content, 'content', 4000), status: 'Pending', response: '', createdAt: stamp() }; state.feedback.unshift(feedback); return ok(feedback, 201);

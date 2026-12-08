@@ -16,9 +16,11 @@ builder.Services.AddSingleton<SqlConnectionFactory>();
 builder.Services.AddSingleton<DatabaseBootstrapper>();
 builder.Services.AddScoped<CafeRepository>();
 builder.Services.AddScoped<ManagementRepository>();
+builder.Services.AddScoped<MaterialReceiptRepository>();
 builder.Services.AddScoped<ManagementService>();
 builder.Services.AddScoped<AuthService>();
 builder.Services.AddScoped<BusinessService>();
+builder.Services.AddScoped<PromotionRepository>();
 builder.Services.AddHostedService<SessionMonitor>();
 builder.Services.AddSignalR();
 builder.Services.AddAuthentication(ApiTokenAuthenticationHandler.SchemeName)
@@ -105,6 +107,17 @@ app.MapGet("/health", async (SqlConnectionFactory connections, CancellationToken
 });
 
 var api = app.MapGroup("/api/v1");
+const string promotionRoles = Roles.Admin + "," + Roles.Owner + "," + Roles.Manager;
+api.MapGet("/promotions", [Authorize(Roles = promotionRoles)] async (PromotionRepository promotions, CancellationToken ct) =>
+    Results.Ok(Api.Data(await promotions.ListAsync(ct))));
+api.MapPost("/promotions", [Authorize(Roles = promotionRoles)] async (SavePromotion request, PromotionRepository promotions, CancellationToken ct) =>
+    (await promotions.SaveAsync(null, request, ct)).ToResult());
+api.MapPatch("/promotions/{id:int}", [Authorize(Roles = promotionRoles)] async (int id, SavePromotion request, PromotionRepository promotions, CancellationToken ct) =>
+    (await promotions.SaveAsync(id, request, ct)).ToResult());
+api.MapPost("/promotions/{id:int}/stop", [Authorize(Roles = promotionRoles)] async (int id, PromotionRepository promotions, CancellationToken ct) =>
+    (await promotions.StopAsync(id, ct)
+        ? OperationResult<object>.Ok(new { id })
+        : OperationResult<object>.Fail("NOT_FOUND", "Không tìm thấy khuyến mãi.", StatusCodes.Status404NotFound)).ToResult());
 api.MapGet("/health", async (SqlConnectionFactory connections, CancellationToken ct) =>
 {
     await using var connection = await connections.OpenAsync(ct);
@@ -180,6 +193,8 @@ api.MapGet("/payroll", [Authorize] async (HttpContext context, ManagementReposit
     Results.Ok(Api.List(await repository.PayrollAsync(context.User.IdentityContext(), ct), context.Request)));
 api.MapGet("/materials", [Authorize] async (HttpContext context, ManagementRepository repository, CancellationToken ct) =>
     Results.Ok(Api.List(await repository.MaterialsAsync(context.User.IdentityContext(), ct), context.Request)));
+api.MapGet("/material-receipts", [Authorize(Roles = Roles.Owner + "," + Roles.Manager)] async (MaterialReceiptRepository repository, CancellationToken ct) =>
+    Results.Ok(Api.Data(await repository.ListAsync(ct))));
 api.MapGet("/bom", [Authorize] async (HttpContext context, ManagementRepository repository, CancellationToken ct) =>
     Results.Ok(Api.List(await repository.BomAsync(context.User.IdentityContext(), ct), context.Request)));
 api.MapGet("/material-requests", [Authorize] async (HttpContext context, ManagementRepository repository, CancellationToken ct) =>

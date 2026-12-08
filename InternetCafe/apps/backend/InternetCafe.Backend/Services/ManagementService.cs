@@ -9,7 +9,7 @@ namespace InternetCafe.Backend.Services;
 // Writes for the administrative/CRM/HR surfaces.  The original database owns
 // balance and stock side effects through triggers, so this class appends their
 // source records instead of duplicating those calculations in the API.
-public sealed class ManagementService(SqlConnectionFactory connections)
+public sealed partial class ManagementService(SqlConnectionFactory connections)
 {
     private readonly PasswordHasher<object> passwords = new();
 
@@ -32,6 +32,7 @@ public sealed class ManagementService(SqlConnectionFactory connections)
             "payroll" => await CreatePayrollAsync(actor, body, ct),
             "accounts" => await CreateAccountAsync(actor, body, ct),
             "materials" => await CreateMaterialAsync(actor, body, ct),
+            "material-receipts" => await CreateMaterialReceiptAsync(actor, body, ct),
             "bom" => await CreateBomAsync(actor, body, ct),
             "material-requests" => await CreateMaterialRequestAsync(actor, body, ct),
             _ => OperationResult<object>.Fail("NOT_FOUND", "Không hỗ trợ loại dữ liệu này.", StatusCodes.Status404NotFound)
@@ -130,12 +131,15 @@ public sealed class ManagementService(SqlConnectionFactory connections)
     {
         if (!actor.IsOperator) return Forbidden();
         var username = Username(Value(body, "username")); var fullName = Required(body, "fullName"); var phone = Required(body, "phone");
+        if (CustomerValidation.Validate(body, requireBirth: true) is { } validation) return Validation(validation);
         var email = Value(body, "email"); var birth = Date(body, "dateOfBirth"); var tier = "Member"; var password = Value(body, "password"); var citizenId = Value(body, "citizenId");
         if (username is null || fullName is null || phone is null || birth is null || string.IsNullOrWhiteSpace(password) || password.Length < 8) return Validation("Thông tin khách hàng hoặc mật khẩu không hợp lệ (mật khẩu tối thiểu 8 ký tự).");
         await using var c = await connections.OpenAsync(ct); await using var tx = (SqlTransaction)await c.BeginTransactionAsync(ct);
         try
         {
             if (await UsernameTakenAsync(c, tx, username, ct)) { await tx.RollbackAsync(ct); return OperationResult<object>.Fail("USERNAME_EXISTS", "Tên đăng nhập đã được sử dụng.", StatusCodes.Status409Conflict); }
+            if (await CustomerValidation.CitizenIdTakenAsync(c, tx, citizenId, null, ct))
+                return OperationResult<object>.Fail("CITIZEN_ID_EXISTS", "CCCD/CMND đã được sử dụng.", StatusCodes.Status409Conflict);
             var tierId = await TierIdAsync(c, tx, tier, ct); if (tierId is null) { await tx.RollbackAsync(ct); return Validation("Hạng thành viên không tồn tại."); }
             var hash = passwords.HashPassword(new object(), password);
             var customerId = await ScalarIntAsync(c, "INSERT INTO dbo.Customers (Username,Password_Hash,Full_Name,Phone_Number,Email,Date_Of_Birth,Hobbies,Citizen_ID,Tier_ID,Status) VALUES (@u,@h,@n,@p,@e,@d,@hb,@cid,@tier,'Active'); SELECT CAST(SCOPE_IDENTITY() AS int);", ct, tx, ("@u", username), ("@h", hash), ("@n", fullName), ("@p", phone), ("@e", Db(email)), ("@d", birth.Value), ("@hb", Db(Value(body, "hobbies"))), ("@cid", Db(citizenId)), ("@tier", tierId.Value));
@@ -332,9 +336,21 @@ public sealed class ManagementService(SqlConnectionFactory connections)
     private async Task<OperationResult<object>> UpdateCustomerAsync(IdentityContext actor, string id, JsonElement body, CancellationToken ct)
     {
         var key = ParseId(id, "c"); if (key is null) return NotFound(); if (!actor.IsOperator && actor.CustomerId != key) return Forbidden(); if (!actor.IsManagement && (Has(body, "tier") || Has(body, "status"))) return Forbidden();
-        await using var c = await connections.OpenAsync(ct); var changes = new List<string>(); var p = new List<(string, object)> { ("@id", key.Value) }; Add(changes, p, "Full_Name", "@name", Value(body, "fullName")); Add(changes, p, "Phone_Number", "@phone", Value(body, "phone")); Add(changes, p, "Email", "@email", Has(body, "email") ? Db(Value(body, "email")) : null); Add(changes, p, "Date_Of_Birth", "@birth", Date(body, "dateOfBirth")); Add(changes, p, "Hobbies", "@hobbies", Value(body, "hobbies")); Add(changes, p, "Citizen_ID", "@cid", Has(body, "citizenId") ? Db(Value(body, "citizenId")) : null); Add(changes, p, "Status", "@status", Value(body, "status"));
-        if (Has(body, "tier")) { var tierId = await TierIdAsync(c, null, Value(body, "tier")!, ct); if (tierId is null) return Validation("Hạng thành viên không tồn tại."); Add(changes, p, "Tier_ID", "@tier", tierId.Value); }
-        return await UpdatedAsync(c, "dbo.Customers", changes, p, ct, () => new { id });
+        if (CustomerValidation.Validate(body) is { } validation) return Validation(validation);
+        await using var c = await connections.OpenAsync(ct);
+        await using var tx = (SqlTransaction)await c.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+        if (await CustomerValidation.CitizenIdTakenAsync(c, tx, Value(body, "citizenId"), key, ct))
+            return OperationResult<object>.Fail("CITIZEN_ID_EXISTS", "CCCD/CMND đã được sử dụng.", StatusCodes.Status409Conflict);
+        var changes = new List<string>(); var p = new List<(string, object)> { ("@id", key.Value) };
+        Add(changes, p, "Full_Name", "@name", Value(body, "fullName")); Add(changes, p, "Phone_Number", "@phone", Value(body, "phone"));
+        Add(changes, p, "Email", "@email", Has(body, "email") ? Db(Value(body, "email")) : null);
+        Add(changes, p, "Date_Of_Birth", "@birth", Date(body, "dateOfBirth")); Add(changes, p, "Hobbies", "@hobbies", Value(body, "hobbies"));
+        Add(changes, p, "Citizen_ID", "@cid", Has(body, "citizenId") ? Db(Value(body, "citizenId")) : null); Add(changes, p, "Status", "@status", Value(body, "status"));
+        if (Has(body, "tier")) { var tierId = await TierIdAsync(c, tx, Value(body, "tier")!, ct); if (tierId is null) return Validation("Hạng thành viên không tồn tại."); Add(changes, p, "Tier_ID", "@tier", tierId.Value); }
+        if (changes.Count == 0) return Validation("Không có dữ liệu để cập nhật.");
+        var affected = await ExecuteNonQueryAsync(c, $"UPDATE dbo.Customers SET {string.Join(',', changes)} WHERE Customer_ID=@id", ct, tx, p.ToArray());
+        await tx.CommitAsync(ct);
+        return affected == 0 ? NotFound() : OperationResult<object>.Ok(new { id });
     }
 
     private async Task<OperationResult<object>> UpdateCategoryAsync(IdentityContext actor, string id, JsonElement body, CancellationToken ct) => await UpdateSimpleAsync(actor, id, body, ct, "cat", "dbo.Product_Categories", "Category_Name", "name");
@@ -677,11 +693,11 @@ public sealed class ManagementService(SqlConnectionFactory connections)
         {
             var lifecycle = await StringScalarAsync(c, "SELECT Lifecycle_Status FROM dbo.Surveys WITH (UPDLOCK,HOLDLOCK) WHERE Survey_ID=@id", ct, tx, ("@id", key.Value));
             if (lifecycle is null) { await tx.RollbackAsync(ct); return NotFound(); }
-            if (lifecycle != "Draft") { await tx.RollbackAsync(ct); return OperationResult<object>.Fail(lifecycle == "Closed" ? "SURVEY_CLOSED" : "SURVEY_PUBLISHED", "Khảo sát không còn ở trạng thái nháp.", StatusCodes.Status409Conflict); }
+            if (lifecycle is not ("Draft" or "Closed")) { await tx.RollbackAsync(ct); return OperationResult<object>.Fail("SURVEY_PUBLISHED", "Khảo sát đang được phát hành.", StatusCodes.Status409Conflict); }
             var count = await ScalarIntAsync(c, "SELECT COUNT(*) FROM dbo.Customers WHERE Customer_ID IN (SELECT value FROM STRING_SPLIT(@ids,',')) AND Status='Active'", ct, tx, ("@ids", string.Join(',', customers)));
             if (count != customers.Length) { await tx.RollbackAsync(ct); return Validation("Có khách hàng không tồn tại hoặc không còn hoạt động."); }
             foreach (var customerId in customers)
-                await ExecuteNonQueryAsync(c, "INSERT INTO dbo.Survey_Targets (Survey_ID,Customer_ID) VALUES (@survey,@customer)", ct, tx, ("@survey", key.Value), ("@customer", customerId));
+                await ExecuteNonQueryAsync(c, "IF NOT EXISTS (SELECT 1 FROM dbo.Survey_Targets WHERE Survey_ID=@survey AND Customer_ID=@customer) INSERT INTO dbo.Survey_Targets (Survey_ID,Customer_ID) VALUES (@survey,@customer)", ct, tx, ("@survey", key.Value), ("@customer", customerId));
             await ExecuteNonQueryAsync(c, "UPDATE dbo.Surveys SET Is_Active=1, Lifecycle_Status='Published' WHERE Survey_ID=@id", ct, tx, ("@id", key.Value));
             await tx.CommitAsync(ct); return OperationResult<object>.Ok(new { id, status = "Published", customerIds = customers.Select(x => Id("c", x)).ToArray() });
         }
@@ -742,7 +758,23 @@ public sealed class ManagementService(SqlConnectionFactory connections)
 
     private async Task<OperationResult<object>> DeleteSurveyAsync(IdentityContext actor, string id, CancellationToken ct)
     {
-        if (!actor.IsManagement) return Forbidden(); var key = ParseId(id, "survey"); if (key is null) return NotFound(); await using var c = await connections.OpenAsync(ct); var n = await ExecuteNonQueryAsync(c, "DELETE FROM dbo.Surveys WHERE Survey_ID=@id AND Is_Active=0", ct, ("@id", key.Value)); return n == 0 ? OperationResult<object>.Fail("INVALID_TRANSITION", "Chỉ có thể xóa khảo sát nháp.", StatusCodes.Status409Conflict) : OperationResult<object>.Ok(new { id, deleted = true });
+        if (!actor.IsManagement) return Forbidden(); var key = ParseId(id, "survey"); if (key is null) return NotFound();
+        await using var c = await connections.OpenAsync(ct);
+        await using var tx = (SqlTransaction)await c.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+        try
+        {
+            if (await StringScalarAsync(c, "SELECT Lifecycle_Status FROM dbo.Surveys WITH (UPDLOCK,HOLDLOCK) WHERE Survey_ID=@id", ct, tx, ("@id", key.Value)) is null)
+            { await tx.RollbackAsync(ct); return NotFound(); }
+            await ExecuteNonQueryAsync(c, """
+                DELETE FROM dbo.Survey_Responses WHERE Survey_ID=@id;
+                DELETE FROM dbo.Survey_Targets WHERE Survey_ID=@id;
+                DELETE FROM dbo.Survey_Questions WHERE Survey_ID=@id;
+                DELETE FROM dbo.Surveys WHERE Survey_ID=@id;
+                """, ct, tx, ("@id", key.Value));
+            await tx.CommitAsync(ct);
+            return OperationResult<object>.Ok(new { id, deleted = true });
+        }
+        catch { await tx.RollbackAsync(ct); throw; }
     }
 
     private async Task<OperationResult<object>> UpdateSimpleAsync(IdentityContext actor, string id, JsonElement body, CancellationToken ct, string prefix, string table, string column, string field)
