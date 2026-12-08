@@ -1,6 +1,7 @@
 using System.IO;
 using System.Windows;
 using InternetCafe.Client.Core;
+using InternetCafe.Client.ViewModels;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -55,7 +56,8 @@ public partial class App : Application
                 ? configuredMachine.Trim()
                 : Environment.MachineName.ToLowerInvariant();
             isWindowed |= builder.Configuration.GetValue<bool>("Kiosk:Windowed");
-            builder.Services.AddSingleton(services => new MainViewModel(services.GetRequiredService<ICafeApi>(), services.GetRequiredService<IRealtimeUpdates>(), services.GetRequiredService<INotificationService>(), machineId));
+            builder.Services.AddSingleton<ClientOperations>();
+            builder.Services.AddSingleton(services => new MainViewModel(services.GetRequiredService<ClientOperations>(), services.GetRequiredService<IRealtimeUpdates>(), services.GetRequiredService<INotificationService>(), machineId));
             builder.Services.AddSingleton<MainWindow>();
             host = builder.Build(); 
             await host.StartAsync();

@@ -99,5 +99,10 @@ export function createSeed(now = new Date()): Workspace {
     { id: 'g-003', code: 'cs2', name: 'Counter-Strike 2', category: 'Bắn súng (FPS)', executablePath: 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\Counter-Strike Global Offensive\\game\\bin\\win64\\cs2.exe', bannerUrl: 'http://127.0.0.1:5055/images/games/cs2.jpg', description: 'Tựa game bắn súng góc nhìn thứ nhất kinh điển của Valve.', active: true },
     { id: 'g-004', code: 'pubg', name: 'PUBG: BATTLEGROUNDS', category: 'Sinh tồn', executablePath: 'C:\\Program Files (x86)\\Steam\\steamapps\\common\\PUBG\\TslGame\\Binaries\\Win64\\TslGame.exe', bannerUrl: 'http://127.0.0.1:5055/images/games/pubg.jpg', description: 'Tựa game sinh tồn Battle Royale 100 người khốc liệt.', active: true },
   ];
+  state.materials = [
+    { id: 'mat-001', code: 'MAT-MIGOI', name: 'Mì gói Hảo Hảo', unit: 'gói', stockQuantity: 120, reorderLevel: 30, unitCost: 4500, status: 'Active' },
+    { id: 'mat-002', code: 'MAT-TRUNG', name: 'Trứng gà', unit: 'quả', stockQuantity: 85, reorderLevel: 20, unitCost: 3000, status: 'Active' },
+    { id: 'mat-003', code: 'MAT-CAPHE', name: 'Bột cà phê Robusta', unit: 'g', stockQuantity: 2500, reorderLevel: 500, unitCost: 250, status: 'Active' },
+  ];
   return state;
 }

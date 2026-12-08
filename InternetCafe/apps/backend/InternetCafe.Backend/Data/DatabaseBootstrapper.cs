@@ -3,14 +3,25 @@ using Microsoft.Data.SqlClient;
 
 namespace InternetCafe.Backend.Data;
 
-public sealed class DatabaseBootstrapper(SqlConnectionFactory connections, IHostEnvironment environment, IConfiguration configuration)
+public sealed class DatabaseBootstrapper(SqlConnectionFactory connections)
 {
     public async Task ApplyAsync(CancellationToken cancellationToken = default)
     {
         await using var connection = await connections.OpenAsync(cancellationToken);
         await EnsureGroupSchemaAsync(connection, cancellationToken);
-        // SQL Server must see these columns before compiling the migration's INSERT/UPDATE statements.
+        // SQL Server compiles a whole command before executing ALTER TABLE in it.
+        // Add columns in a separate batch before MigrationSql references them.
         await using (var columns = new SqlCommand("""
+            IF COL_LENGTH('dbo.Transactions', 'Recorded_At_Utc') IS NULL
+                ALTER TABLE dbo.Transactions ADD Recorded_At_Utc DATETIME2 NULL
+                    CONSTRAINT DF_Transactions_Recorded_At_Utc DEFAULT SYSUTCDATETIME();
+            IF COL_LENGTH('dbo.Transactions', 'Topup_Bonus') IS NULL
+                ALTER TABLE dbo.Transactions ADD Topup_Bonus DECIMAL(12,2) NULL;
+            IF COL_LENGTH('dbo.Orders', 'Recorded_At_Utc') IS NULL
+                ALTER TABLE dbo.Orders ADD Recorded_At_Utc DATETIME2 NULL
+                    CONSTRAINT DF_Orders_Recorded_At_Utc DEFAULT SYSUTCDATETIME();
+            IF COL_LENGTH('dbo.Orders', 'Served_At') IS NULL
+                ALTER TABLE dbo.Orders ADD Served_At DATETIME2 NULL;
             IF COL_LENGTH('dbo.Products', 'Image_Url') IS NULL
                 ALTER TABLE dbo.Products ADD Image_Url NVARCHAR(500) NULL;
             IF COL_LENGTH('dbo.Payroll', 'Workflow_Status') IS NULL
@@ -20,10 +31,37 @@ public sealed class DatabaseBootstrapper(SqlConnectionFactory connections, IHost
                 ALTER TABLE dbo.Inventory_Transactions ADD Supplier_ID INT NULL;
             """, connection))
             await columns.ExecuteNonQueryAsync(cancellationToken);
+        // Imported seed SQL used GETDATE(), while API writes use UTC. Only repair
+        // legacy stamps that are demonstrably ahead of UTC but within the local offset.
+        // Preserve the original Trans_Date and receipt code; backfill once, not on reads.
+        await using (var recordedDates = new SqlCommand("""
+            DECLARE @utcNow DATETIME2 = SYSUTCDATETIME();
+            DECLARE @localNow DATETIME2 = SYSDATETIME();
+            DECLARE @offsetMinutes INT = DATEDIFF(minute, @utcNow, @localNow);
+            UPDATE dbo.Transactions SET Recorded_At_Utc =
+                CASE WHEN @offsetMinutes > 0 AND Trans_Date > @utcNow AND Trans_Date <= @localNow
+                     THEN DATEADD(minute, -@offsetMinutes, Trans_Date)
+                     ELSE Trans_Date END
+            WHERE Recorded_At_Utc IS NULL;
+            -- Existing order charges already carry the UTC timestamp repaired above.
+            -- Keep Order_Date untouched, including imported seed/history timestamps.
+            UPDATE o SET Recorded_At_Utc = COALESCE(
+                (SELECT TOP(1) t.Recorded_At_Utc FROM dbo.Transactions t
+                 WHERE t.Order_ID=o.Order_ID AND t.Trans_Type='FoodOrder' ORDER BY t.Transaction_ID),
+                CASE WHEN @offsetMinutes > 0 AND o.Order_Date > @utcNow AND o.Order_Date <= @localNow
+                     THEN DATEADD(minute, -@offsetMinutes, o.Order_Date)
+                     ELSE o.Order_Date END)
+            FROM dbo.Orders o WHERE o.Recorded_At_Utc IS NULL;
+
+            """, connection))
+            await recordedDates.ExecuteNonQueryAsync(cancellationToken);
         await using (var command = new SqlCommand(MigrationSql, connection))
             await command.ExecuteNonQueryAsync(cancellationToken);
-
-        if (!environment.IsDevelopment() && !configuration.GetValue<bool>("Backend:EnableDemoData")) return;
+        foreach (var statement in MaterialReceiptSql.Statements)
+        {
+            await using var receiptSchema = new SqlCommand(statement, connection);
+            await receiptSchema.ExecuteNonQueryAsync(cancellationToken);
+        }
 
         // The group schema deliberately owns its business data.  This seed only fills an
         // empty table, so starting the API never overwrites a classmate's existing data.
@@ -166,7 +204,18 @@ public sealed class DatabaseBootstrapper(SqlConnectionFactory connections, IHost
         SET XACT_ABORT ON;
         BEGIN TRANSACTION;
 
+        -- An order has one wallet debit and at most one refund, not just one transaction.
+        IF EXISTS (
+            SELECT 1 FROM sys.indexes i
+            WHERE i.object_id=OBJECT_ID('dbo.Transactions') AND i.name='UQ_Transactions_Order'
+            AND NOT EXISTS (SELECT 1 FROM sys.index_columns ic WHERE ic.object_id=i.object_id AND ic.index_id=i.index_id AND ic.key_ordinal=2)
+        ) DROP INDEX UQ_Transactions_Order ON dbo.Transactions;
+        IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id=OBJECT_ID('dbo.Transactions') AND name='UQ_Transactions_Order')
+            CREATE UNIQUE INDEX UQ_Transactions_Order ON dbo.Transactions(Order_ID, Trans_Type) WHERE Order_ID IS NOT NULL;
+
+
         IF COL_LENGTH('dbo.Customers', 'Email') IS NULL ALTER TABLE dbo.Customers ADD Email VARCHAR(100) NULL;
+        IF COL_LENGTH('dbo.Products', 'Image_Url') IS NULL ALTER TABLE dbo.Products ADD Image_Url NVARCHAR(500) NULL;
         IF COL_LENGTH('dbo.Orders', 'Notes') IS NULL ALTER TABLE dbo.Orders ADD Notes NVARCHAR(500) NULL;
         IF COL_LENGTH('dbo.Employees', 'Qualification') IS NULL ALTER TABLE dbo.Employees ADD Qualification NVARCHAR(255) NULL;
         IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('dbo.Employees') AND name = 'Gender' AND TYPE_NAME(user_type_id) <> 'nvarchar')
@@ -224,6 +273,39 @@ public sealed class DatabaseBootstrapper(SqlConnectionFactory connections, IHost
         );
         IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UQ_TopUp_Requests_Customer_Key')
             CREATE UNIQUE INDEX UQ_TopUp_Requests_Customer_Key ON dbo.TopUp_Requests(Customer_ID, Idempotency_Key) WHERE Idempotency_Key IS NOT NULL;
+        IF COL_LENGTH('dbo.TopUp_Requests', 'Bonus_Amount') IS NULL
+            ALTER TABLE dbo.TopUp_Requests ADD Bonus_Amount DECIMAL(12,2) NOT NULL
+                CONSTRAINT DF_TopUp_Requests_Bonus DEFAULT 0, Combo_ID INT NULL, Promotion_Name NVARCHAR(150) NULL;
+
+        IF OBJECT_ID('dbo.Promotions', 'U') IS NULL
+            CREATE TABLE dbo.Promotions (
+                Promotion_ID INT IDENTITY PRIMARY KEY,
+                Name NVARCHAR(150) NOT NULL,
+                Scope VARCHAR(12) NOT NULL CONSTRAINT CK_Promotions_Scope CHECK (Scope IN ('Topup', 'Category', 'Product', 'Food')),
+                Rate_Percent INT NOT NULL CHECK (Rate_Percent BETWEEN 1 AND 100),
+                Target_Ids NVARCHAR(MAX) NOT NULL,
+                Created_At DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+                Stopped_At DATETIME2 NULL
+            );
+        ELSE IF OBJECT_ID('dbo.CK_Promotions_Scope', 'C') IS NULL
+        BEGIN
+            DECLARE @oldScopeConstraint SYSNAME;
+            SELECT @oldScopeConstraint = name FROM sys.check_constraints
+            WHERE parent_object_id = OBJECT_ID('dbo.Promotions')
+              AND COL_NAME(parent_object_id, parent_column_id) = 'Scope';
+            DECLARE @replaceScopeCheck NVARCHAR(MAX) =
+                COALESCE(N'ALTER TABLE dbo.Promotions DROP CONSTRAINT ' + QUOTENAME(@oldScopeConstraint) + N'; ', N'') +
+                N'ALTER TABLE dbo.Promotions WITH CHECK ADD CONSTRAINT CK_Promotions_Scope CHECK (Scope IN (''Topup'', ''Category'', ''Product'', ''Food''));';
+            EXEC sys.sp_executesql @replaceScopeCheck;
+        END;
+
+        IF COL_LENGTH('dbo.Promotions', 'Promotion_Code') IS NULL
+            ALTER TABLE dbo.Promotions ADD Promotion_Code AS
+                CONVERT(VARCHAR(13), 'KM-' + CASE
+                    WHEN Promotion_ID < 1000000
+                        THEN RIGHT('000000' + CONVERT(VARCHAR(10), Promotion_ID), 6)
+                    ELSE CONVERT(VARCHAR(10), Promotion_ID)
+                END) PERSISTED;
 
         IF OBJECT_ID('dbo.Machine_Heartbeats', 'U') IS NULL
         CREATE TABLE dbo.Machine_Heartbeats (
@@ -274,6 +356,8 @@ public sealed class DatabaseBootstrapper(SqlConnectionFactory connections, IHost
         -- Each schema addition runs through dynamic SQL. SQL Server compiles an
         -- entire batch before executing it, so a later constraint in the same
         -- batch cannot reliably refer to a column added immediately above.
+        IF COL_LENGTH('dbo.Inventory_Transactions', 'Supplier_ID') IS NULL
+            EXEC(N'ALTER TABLE dbo.Inventory_Transactions ADD Supplier_ID INT NULL;');
         IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = 'FK_Inventory_Transactions_Supplier')
             EXEC(N'ALTER TABLE dbo.Inventory_Transactions ADD CONSTRAINT FK_Inventory_Transactions_Supplier
                    FOREIGN KEY (Supplier_ID) REFERENCES dbo.Suppliers(Supplier_ID);');
@@ -305,6 +389,9 @@ public sealed class DatabaseBootstrapper(SqlConnectionFactory connections, IHost
                WHERE s.Lifecycle_Status = ''Published'' AND c.Status = ''Active''
                  AND NOT EXISTS (SELECT 1 FROM dbo.Survey_Targets st WHERE st.Survey_ID = s.Survey_ID);');
 
+        IF COL_LENGTH('dbo.Payroll', 'Workflow_Status') IS NULL
+            EXEC(N'ALTER TABLE dbo.Payroll ADD Workflow_Status VARCHAR(20) NOT NULL
+                   CONSTRAINT DF_Payroll_Workflow_Status DEFAULT ''Draft'';');
         IF NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = 'CHK_Payroll_Workflow_Status')
             EXEC(N'ALTER TABLE dbo.Payroll ADD CONSTRAINT CHK_Payroll_Workflow_Status
                    CHECK (Workflow_Status IN (''Draft'', ''Approved'', ''Paid''));');
@@ -453,14 +540,6 @@ public sealed class DatabaseBootstrapper(SqlConnectionFactory connections, IHost
             WHERE Inv_Trans_ID = 2;
 
         -- Production upgrade 1: Cho phép Withdraw trong Transactions
-        -- Each order may have one charge and one refund, both recorded in the ledger.
-        IF EXISTS (SELECT 1 FROM sys.indexes i WHERE i.object_id = OBJECT_ID('dbo.Transactions')
-                   AND i.name = 'UQ_Transactions_Order'
-                   AND (SELECT COUNT(*) FROM sys.index_columns ic WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.key_ordinal > 0) = 1)
-            DROP INDEX UQ_Transactions_Order ON dbo.Transactions;
-        IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID('dbo.Transactions') AND name = 'UQ_Transactions_Order')
-            CREATE UNIQUE INDEX UQ_Transactions_Order ON dbo.Transactions (Order_ID, Trans_Type) WHERE Order_ID IS NOT NULL;
-
         IF EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = 'CHK_Trans_Type')
         BEGIN
             ALTER TABLE dbo.Transactions DROP CONSTRAINT CHK_Trans_Type;
@@ -483,7 +562,7 @@ public sealed class DatabaseBootstrapper(SqlConnectionFactory connections, IHost
             ;WITH Deltas AS (
                 SELECT i.Customer_ID,
                        SUM(CASE i.Trans_Type
-                            WHEN ''TopUp'' THEN i.Amount + ISNULL(cb.Bonus_Balance, 0)
+                            WHEN ''TopUp'' THEN i.Amount + COALESCE(i.Topup_Bonus, cb.Bonus_Balance, 0)
                             WHEN ''Refund'' THEN i.Amount
                             WHEN ''Rental'' THEN -i.Amount
                             WHEN ''FoodOrder'' THEN -i.Amount
@@ -503,7 +582,7 @@ public sealed class DatabaseBootstrapper(SqlConnectionFactory connections, IHost
             ;WITH TransactionDeltas AS (
                 SELECT i.Transaction_ID, i.Customer_ID, i.Trans_Type,
                        CASE i.Trans_Type
-                            WHEN ''TopUp'' THEN i.Amount + ISNULL(cb.Bonus_Balance, 0)
+                            WHEN ''TopUp'' THEN i.Amount + COALESCE(i.Topup_Bonus, cb.Bonus_Balance, 0)
                             WHEN ''Refund'' THEN i.Amount
                             WHEN ''Rental'' THEN -i.Amount
                             WHEN ''FoodOrder'' THEN -i.Amount
@@ -531,6 +610,8 @@ public sealed class DatabaseBootstrapper(SqlConnectionFactory connections, IHost
             WHERE rb.Trans_Type = ''TopUp''
               AND t.Balance_Before IS NULL;
         END;');
+        EXEC sys.sp_settriggerorder @triggername = 'dbo.TR_Sync_Customer_Balance',
+            @order = 'First', @stmttype = 'INSERT';
 
         -- Production upgrade 3: Gói Combo nạp giờ thực tế
         EXEC(N'

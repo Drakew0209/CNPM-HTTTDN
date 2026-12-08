@@ -31,22 +31,25 @@ public sealed class AuthService(SqlConnectionFactory connections)
         await token.ExecuteNonQueryAsync(ct);
         return new LoginResponse(rawToken, new ApiUser(EntityId(account), account.Username, account.FullName, account.Role, Permissions(account.Role)));
     }
-
     public async Task LogoutAsync(int accountId, CancellationToken ct)
     {
         await using var connection = await connections.OpenAsync(ct);
-        await using var command = new SqlCommand("UPDATE dbo.App_Tokens SET Revoked_At = SYSUTCDATETIME() WHERE Account_ID = @accountId AND Revoked_At IS NULL", connection);
+        await using var command = new SqlCommand(
+            "UPDATE dbo.App_Tokens SET Revoked_At = SYSUTCDATETIME() WHERE Account_ID = @accountId AND Revoked_At IS NULL",
+            connection);
         command.Parameters.AddWithValue("@accountId", accountId);
         await command.ExecuteNonQueryAsync(ct);
     }
 
+
     public async Task<OperationResult<object>> RegisterAsync(RegisterRequest request, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(request.Username) || request.Username.Trim().Length is < 3 or > 50 ||
-            request.Password is null || request.Password.Length is < 8 or > 128 || string.IsNullOrWhiteSpace(request.FullName) || string.IsNullOrWhiteSpace(request.Phone))
+        if (string.IsNullOrWhiteSpace(request.Username) || request.Username.Length is < 3 or > 50 || string.IsNullOrEmpty(request.Password) || request.Password.Length < 8 || string.IsNullOrWhiteSpace(request.FullName) || string.IsNullOrWhiteSpace(request.Phone))
             return OperationResult<object>.Fail("VALIDATION_ERROR", "Kiểm tra lại tên đăng nhập, mật khẩu, họ tên và số điện thoại.");
+        if (CustomerValidation.Validate(request.DateOfBirth, request.Email, request.CitizenId, requireBirth: true) is { } validation)
+            return OperationResult<object>.Fail("VALIDATION_ERROR", validation);
         await using var connection = await connections.OpenAsync(ct);
-        await using var transaction = await connection.BeginTransactionAsync(ct);
+        await using var transaction = await connection.BeginTransactionAsync(System.Data.IsolationLevel.Serializable, ct);
         try
         {
             var username = request.Username.Trim();
@@ -58,6 +61,8 @@ public sealed class AuthService(SqlConnectionFactory connections)
             await existsReader.CloseAsync();
             if (taken) { await transaction.RollbackAsync(ct); return OperationResult<object>.Fail("USERNAME_EXISTS", "Tên đăng nhập đã được sử dụng.", StatusCodes.Status409Conflict); }
 
+            if (await CustomerValidation.CitizenIdTakenAsync(connection, (SqlTransaction)transaction, request.CitizenId, null, ct))
+                return OperationResult<object>.Fail("CITIZEN_ID_EXISTS", "CCCD/CMND đã được sử dụng.", StatusCodes.Status409Conflict);
             var passwordHash = passwords.HashPassword(new object(), request.Password);
             await using var customer = new SqlCommand("""
                 INSERT INTO dbo.Customers (Username, Password_Hash, Full_Name, Phone_Number, Email, Date_Of_Birth, Hobbies, Citizen_ID, Tier_ID, Status)
@@ -95,7 +100,7 @@ public sealed class AuthService(SqlConnectionFactory connections)
 
     public async Task<OperationResult<object>> ChangePasswordAsync(int accountId, ChangePasswordRequest request, CancellationToken ct)
     {
-        if (string.IsNullOrEmpty(request.CurrentPassword) || request.NewPassword is null || request.NewPassword.Length is < 8 or > 128) return OperationResult<object>.Fail("INVALID_PASSWORD", "Mật khẩu mới cần từ 8 đến 128 ký tự và phải cung cấp mật khẩu hiện tại.");
+        if (request.NewPassword.Length < 8) return OperationResult<object>.Fail("INVALID_PASSWORD", "Mật khẩu mới cần tối thiểu 8 ký tự.");
         await using var connection = await connections.OpenAsync(ct);
         await using var find = new SqlCommand("SELECT Password_Hash FROM dbo.App_Accounts WHERE Account_ID = @id", connection);
         find.Parameters.AddWithValue("@id", accountId);

@@ -13,6 +13,88 @@ describe('shared business API', () => {
     [customer, manager, cashier, staff, admin] = ['gamer', 'manager', 'cashier', 'staff', 'admin'].map(name => login(name).body.data.accessToken);
   });
 
+  it('credits combo and regular top-up bonuses independently and honors pending requests after stopping', () => {
+    const create = { name: 'Top-up 10%', scope: 'Topup', percent: 10 };
+    expect(call('POST', '/promotions', create, cashier).status).toBe(403);
+    const { id } = call('POST', '/promotions', create, admin).body.data;
+    const before = row('customers', 'c-001').balance;
+    const regular = call('POST', '/topups', { amount: 50000, expectedBonus: 5000 }).body.data;
+    const combo = call('POST', '/topups', { amount: 50000, comboId: 'combo-005', expectedBonus: 20000 }).body.data;
+    expect(regular.bonusAmount).toBe(5000);
+    expect(combo.bonusAmount).toBe(20000);
+    expect(call('POST', '/topups', { amount: 40000, comboId: 'combo-005' }).status).toBe(409);
+    expect(call('POST', `/promotions/${id}/stop`, undefined, admin).status).toBe(200);
+    expect(call('POST', '/topups', { amount: 50000 }).body.data.bonusAmount).toBe(0);
+    for (const request of [regular, combo])
+      expect(call('POST', `/topups/${request.id}/decision`, { status: 'Approved' }, cashier).status).toBe(200);
+    expect(row('customers', 'c-001').balance).toBe(before + 125000);
+    expect(call('POST', `/topups/${combo.id}/decision`, { status: 'Approved' }, cashier).status).toBe(409);
+  });
+
+  it('updates mixed F&B targets, prevents conflicting active offers and supports a free order', () => {
+    const product = row('products', 'p-001');
+    const mixed = { name: 'Free items', scope: 'Food', percent: 100, targetIds: [product.categoryId, 'p-002'] };
+    const { id } = call('POST', '/promotions', mixed, admin).body.data;
+    const code = call('GET', '/promotions', undefined, admin).body.data[0].code;
+    expect(code).toBe('KM-000001');
+    const single = { name: 'Single product', scope: 'Product', percent: 20, targetIds: [product.id] };
+    expect(call('POST', '/promotions', single, manager)).toMatchObject({
+      status: 409, body: { error: { code: 'PROMOTION_OVERLAP', message: expect.stringContaining(code) } },
+    });
+    expect(call('POST', '/promotions', { ...mixed, scope: 'Category', targetIds: ['cat-food'] }, admin).status).toBe(409);
+    const updated = { ...mixed, targetIds: [product.categoryId, 'p-004'] };
+    expect(call('PATCH', `/promotions/${id}`, updated, cashier).status).toBe(403);
+    expect(call('PATCH', `/promotions/${id}`, updated, admin).status).toBe(200);
+    const second = call('POST', '/promotions', { ...single, targetIds: ['p-002'] }, manager);
+    expect(second.status).toBe(200);
+    expect(call('PATCH', `/promotions/${id}`, mixed, admin).status).toBe(409);
+    expect(call('GET', '/promotions', undefined, admin).body.data.find((p: { id: number }) => p.id === id))
+      .toMatchObject({ code, targetIds: updated.targetIds });
+    const prices = call('GET', '/workspace').body.data.products;
+    expect(prices.find((p: { id: string }) => p.id === product.id)).toMatchObject({ price: 0, originalPrice: product.price });
+    expect(prices.find((p: { id: string }) => p.id === 'p-004').price).toBe(0);
+    expect(prices.find((p: { id: string }) => p.id === 'p-002').price).toBe(row('products', 'p-002').price * 0.8);
+    expect(call('POST', '/sessions/start', { computerId: 'pc-01' }).status).toBe(201);
+    const input = { computerId: 'pc-01', items: [{ productId: product.id, quantity: 1, expectedUnitPrice: 0 }] };
+    const order = call('POST', '/orders', input).body.data;
+    expect(order.total).toBe(0);
+    expect(call('POST', `/orders/${order.id}/transition`, { status: 'Cancelled' }).status).toBe(200);
+    expect(row('products', product.id).stock).toBe(product.stock);
+    expect(call('POST', `/promotions/${id}/stop`, undefined, admin).status).toBe(200);
+    expect(call('PATCH', `/promotions/${id}`, mixed, admin).status).toBe(409);
+    expect(call('POST', '/orders', input).body.error.code).toBe('PRICE_CHANGED');
+    expect(call('POST', '/promotions', single, manager).status).toBe(200);
+    expect(call('GET', '/products/' + product.id).body.data.price).toBe(product.price - Math.floor(product.price * 0.2));
+  });
+
+  it('reopens surveys without losing responses or targets and prevents repeat answers', () => {
+    expect(call('POST', '/surveys/survey-001/responses', { answers: { 'q-1': 'Hài lòng', 'q-2': 'Món mới' } }).status).toBe(201);
+    const original = row('surveys', 'survey-001');
+    expect(call('PATCH', '/surveys/survey-001', { status: 'Closed' }, manager).status).toBe(200);
+    expect(call('POST', '/surveys/survey-001/publish', { customerIds: ['c-001'] }, cashier).status).toBe(403);
+    expect(call('POST', '/surveys/survey-001/publish', { customerIds: [] }, manager).status).toBe(422);
+    expect(call('POST', '/surveys/survey-001/publish', { customerIds: ['c-001'] }, manager).status).toBe(200);
+    const reopened = row('surveys', 'survey-001');
+    expect(reopened.responses).toEqual(original.responses);
+    expect(reopened.customerIds).toEqual(original.customerIds);
+    expect(call('POST', '/surveys/survey-001/publish', { customerIds: ['c-001'] }, manager).status).toBe(409);
+    expect(call('POST', '/surveys/survey-001/responses', { answers: { 'q-1': 'Hài lòng', 'q-2': 'Món mới' } }).status).toBe(409);
+  });
+
+  it('allows management to delete draft, published and closed surveys including responses, but denies other roles', () => {
+    expect(call('DELETE', '/surveys/survey-001', undefined, customer).status).toBe(403);
+    expect(call('DELETE', '/surveys/survey-001', undefined, cashier).status).toBe(403);
+    expect(call('DELETE', '/surveys/survey-002', undefined, manager).status).toBe(200);
+    expect(call('DELETE', '/surveys/survey-001', undefined, manager).status).toBe(200);
+    expect(call('GET', '/surveys/survey-001').status).toBe(404);
+    expect(row('surveys', 'survey-001')).toBeUndefined();
+    expect(call('DELETE', '/surveys/survey-001', undefined, manager).status).toBe(404);
+    const created = call('POST', '/surveys', { title: 'Temporary', questions: [{ id: 'q', text: 'Q', options: ['A', 'B'] }] }, manager).body.data;
+    expect(call('POST', `/surveys/${created.id}/publish`, { customerIds: ['c-001'] }, manager).status).toBe(200);
+    expect(call('PATCH', `/surveys/${created.id}`, { status: 'Closed' }, manager).status).toBe(200);
+    expect(call('DELETE', `/surveys/${created.id}`, undefined, manager).status).toBe(200);
+  });
+
   it('authenticates all demo roles, enforces bans, and never returns credentials', () => {
     expect(login('gamer').body.data.user).toMatchObject({ id: 'c-001', role: 'Customer' });
     expect(login('staff').body.data.user.id).toBe('e-001');
